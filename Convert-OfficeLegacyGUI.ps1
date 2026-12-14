@@ -5,8 +5,8 @@
 .NOTES
     - Compatible amb execució directa (.ps1) i compilació amb ps2exe (-noConsole -STA -DPIAware).
     - Desar el fitxer en format UTF-8 amb BOM per preservar els accents a PowerShell 5.1.
-    - Processa cada fitxer en una carpeta temporal local curta (%TEMP%\oc_xxxx), amb detecció
-      de magic bytes, gestió opcional de Mark of the Web i fallback automàtic a LibreOffice.
+    - Desa la configuració a %APPDATA%\Convert-OfficeLegacyGUI\Convert-OfficeLegacyGUI.config.json
+      (amb fallback a la carpeta de l'executable si no pot escriure a %APPDATA%).
 #>
 
 Set-StrictMode -Version Latest
@@ -75,8 +75,33 @@ function Get-AppDirectory {
     return [System.AppDomain]::CurrentDomain.BaseDirectory.TrimEnd('\')
 }
 
+function Initialize-ConfigPath {
+    param([string]$FallbackDir)
+
+    $fileName = 'Convert-OfficeLegacyGUI.config.json'
+    try {
+        $appDataRoot = [System.Environment]::GetFolderPath([System.Environment+SpecialFolder]::ApplicationData)
+        if ([string]::IsNullOrWhiteSpace($appDataRoot)) {
+            $appDataRoot = $env:APPDATA
+        }
+        if (-not [string]::IsNullOrWhiteSpace($appDataRoot)) {
+            $appDataDir = Join-Path $appDataRoot 'Convert-OfficeLegacyGUI'
+            if (-not (Test-Path -LiteralPath $appDataDir)) {
+                [void][System.IO.Directory]::CreateDirectory($appDataDir)
+            }
+            # Verifica permisos d'escriptura a %APPDATA%\Convert-OfficeLegacyGUI
+            $probePath = Join-Path $appDataDir ('.probe_' + [Guid]::NewGuid().ToString('N'))
+            [System.IO.File]::WriteAllText($probePath, '')
+            [System.IO.File]::Delete($probePath)
+            return (Join-Path $appDataDir $fileName)
+        }
+    } catch { }
+
+    return (Join-Path $FallbackDir $fileName)
+}
+
 $script:AppDir          = Get-AppDirectory
-$script:ConfigPath      = Join-Path $script:AppDir 'Convert-OfficeLegacyGUI.config.json'
+$script:ConfigPath      = Initialize-ConfigPath -FallbackDir $script:AppDir
 $script:AddedPaths      = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
 $script:IsConverting    = $false
 $script:CancelRequested = $false
@@ -106,11 +131,33 @@ function Get-JsonPropertyValue {
     return $DefaultValue
 }
 
+function Save-Config {
+    param([System.Collections.IDictionary]$ConfigData)
+    try {
+        $parentDir = [System.IO.Path]::GetDirectoryName($script:ConfigPath)
+        if ($parentDir -and -not (Test-Path -LiteralPath $parentDir)) {
+            [void][System.IO.Directory]::CreateDirectory($parentDir)
+        }
+        $json = $ConfigData | ConvertTo-Json -Depth 3
+        [System.IO.File]::WriteAllText($script:ConfigPath, $json, [System.Text.UTF8Encoding]::new($false))
+    } catch { }
+}
+
 function Load-Config {
     $cfg = Get-DefaultConfig
-    if (Test-Path -LiteralPath $script:ConfigPath) {
+    $pathToRead = $script:ConfigPath
+
+    # Migració transparent si existeix un JSON anterior al costat de l'executable
+    if (-not (Test-Path -LiteralPath $pathToRead)) {
+        $legacyPath = Join-Path $script:AppDir 'Convert-OfficeLegacyGUI.config.json'
+        if (($legacyPath -ne $pathToRead) -and (Test-Path -LiteralPath $legacyPath)) {
+            $pathToRead = $legacyPath
+        }
+    }
+
+    if (Test-Path -LiteralPath $pathToRead) {
         try {
-            $raw  = Get-Content -LiteralPath $script:ConfigPath -Raw -Encoding UTF8
+            $raw  = Get-Content -LiteralPath $pathToRead -Raw -Encoding UTF8
             $json = $raw | ConvertFrom-Json
             $cfg.OutputMode        = [string](Get-JsonPropertyValue $json 'OutputMode'        $cfg.OutputMode)
             $cfg.CommonFolder      = [string](Get-JsonPropertyValue $json 'CommonFolder'      $cfg.CommonFolder)
@@ -120,15 +167,13 @@ function Load-Config {
             $cfg.Engine            = [string](Get-JsonPropertyValue $json 'Engine'            $cfg.Engine)
         } catch { }
     }
-    return $cfg
-}
 
-function Save-Config {
-    param([hashtable]$ConfigData)
-    try {
-        $json = $ConfigData | ConvertTo-Json -Depth 3
-        [System.IO.File]::WriteAllText($script:ConfigPath, $json, [System.Text.UTF8Encoding]::new($false))
-    } catch { }
+    # Crea el fitxer JSON a %APPDATA%\Convert-OfficeLegacyGUI si encara no existeix
+    if (-not (Test-Path -LiteralPath $script:ConfigPath)) {
+        Save-Config -ConfigData $cfg
+    }
+
+    return $cfg
 }
 
 function Find-LibreOfficePath {
@@ -329,7 +374,6 @@ function Test-IsPasswordError {
 function Test-IsFileBlockOrPolicyError {
     param([System.Exception]$Ex)
     if ($null -eq $Ex) { return $false }
-    # HResults freqüents de File Block / directiva / Vista protegida a Office
     if ($Ex.HResult -in @(-2146822307, -2146823114)) { return $true }
     return ($Ex.Message -match '(?i)(file block|bloqueig de fitxers|bloqueo de archivos|trust center|centre de confian|centro de confian|protected view|vista protegida|registry policy|pol[ií]tica|directiva|blocked by|bloqueado por|bloquejat per|versió.*antiga|versión.*antigua|no es pot obrir.*registre)')
 }
@@ -337,7 +381,6 @@ function Test-IsFileBlockOrPolicyError {
 function Test-IsComDisconnected {
     param([System.Exception]$Ex)
     if ($null -eq $Ex) { return $false }
-    # RPC_S_SERVER_UNAVAILABLE, RPC_E_DISCONNECTED, RPC_S_CALL_FAILED
     return ($Ex.HResult -in @(-2147023174, -2147417848, -2147023170))
 }
 
@@ -522,7 +565,8 @@ $lblEngine.Margin   = New-Object System.Windows.Forms.Padding(0, 6, 6, 0)
 
 $cmbEngine = New-Object System.Windows.Forms.ComboBox
 $cmbEngine.DropDownStyle = [System.Windows.Forms.ComboBoxStyle]::DropDownList
-$cmbEngine.Width         = 310
+$cmbEngine.Width         = 420
+$cmbEngine.DropDownWidth = 420
 [void]$cmbEngine.Items.Add('Automàtic (Office -> Fallback LibreOffice)')
 [void]$cmbEngine.Items.Add('Només Microsoft Office (COM)')
 [void]$cmbEngine.Items.Add('Només LibreOffice (Headless)')
@@ -603,6 +647,20 @@ function Update-FileCounter {
         $count = $listView.Items.Count
         $lblStatus.Text = "Llest. $count fitxer(s) a la cua."
     }
+}
+
+function Resize-EngineComboBox {
+    $maxTextWidth = 0
+    foreach ($entry in $cmbEngine.Items) {
+        $sz = [System.Windows.Forms.TextRenderer]::MeasureText([string]$entry, $cmbEngine.Font)
+        if ($sz.Width -gt $maxTextWidth) {
+            $maxTextWidth = $sz.Width
+        }
+    }
+    $arrowWidth  = [System.Windows.Forms.SystemInformation]::VerticalScrollBarWidth
+    $targetWidth = [Math]::Max(420, $maxTextWidth + $arrowWidth + 28)
+    $cmbEngine.Width         = $targetWidth
+    $cmbEngine.DropDownWidth = $targetWidth
 }
 
 function Resize-ListColumns {
@@ -741,7 +799,7 @@ function Get-SelectedEngineKey {
 }
 
 function Save-CurrentConfig {
-    Save-Config @{
+    Save-Config -ConfigData @{
         OutputMode        = if ($rbCommonFolder.Checked) { 'CommonFolder' } else { 'SameFolder' }
         CommonFolder      = $txtCommonFolder.Text.Trim()
         Overwrite         = $chkOverwrite.Checked
@@ -826,7 +884,6 @@ function Convert-TempFileWithLibreOffice {
     }
     [void][System.IO.Directory]::CreateDirectory($loOutDir)
 
-    # Filtres d'entrada per evitar que LibreOffice obri falsos .xls (HTML/CSV) amb Writer
     $inFilters = @('')
     if ($DeclaredExt -eq '.xls') {
         switch ($RealFormatCode) {
@@ -926,17 +983,16 @@ function Start-ConversionBatch {
     $script:CancelRequested = $false
     Set-UiBusy -Busy $true
 
-    $total        = $listView.Items.Count
-    $okCount      = 0
+    $total         = $listView.Items.Count
+    $okCount       = 0
     $fallbackCount = 0
-    $skipCount    = 0
-    $errCount     = 0
+    $skipCount     = 0
+    $errCount      = 0
 
     $progressBar.Minimum = 0
     $progressBar.Maximum = $total
     $progressBar.Value   = 0
 
-    # Carpeta temporal local de ruta curta per al lot (%TEMP%\oc_xxxx)
     $batchId       = [Guid]::NewGuid().ToString('N').Substring(0, 4)
     $batchTempRoot = Join-Path ([System.IO.Path]::GetTempPath()) "oc_$batchId"
     $workDir       = Join-Path $batchTempRoot 'w'
@@ -980,7 +1036,6 @@ function Start-ConversionBatch {
                 continue
             }
 
-            # Revalidació ràpida de formats no convertibles
             if ($realFormat.Code -eq 'Empty') {
                 $item.SubItems[4].Text = 'Error: fitxer buit (0 bytes)'
                 $item.ForeColor        = [System.Drawing.Color]::DarkRed
@@ -1008,7 +1063,6 @@ function Start-ConversionBatch {
             $item.ForeColor        = [System.Drawing.Color]::DarkBlue
             [System.Windows.Forms.Application]::DoEvents()
 
-            # Prepara còpia temporal local de ruta curta amb extensió coherent als magic bytes
             $tempIn  = Join-Path $workDir ('in' + $realFormat.TempExt)
             $tempOut = Join-Path $workDir ('out.' + $targetFormat)
 
@@ -1016,12 +1070,10 @@ function Start-ConversionBatch {
             $fallbackReason = ''
 
             try {
-                # Neteja prèvia de workDir per evitar restes d'iteracions anteriors
                 Get-ChildItem -LiteralPath $workDir -Force -ErrorAction SilentlyContinue |
                     Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
 
                 [System.IO.File]::Copy($srcPath, $tempIn, $true)
-                # Assegura que la còpia temporal no tingui atribut ReadOnly
                 try {
                     $attrs = [System.IO.File]::GetAttributes($tempIn)
                     if (($attrs -band [System.IO.FileAttributes]::ReadOnly) -ne 0) {
@@ -1044,8 +1096,8 @@ function Start-ConversionBatch {
                             try {
                                 $wordApp = New-Object -ComObject Word.Application
                                 $wordApp.Visible            = $false
-                                $wordApp.DisplayAlerts      = 0  # wdAlertsNone
-                                $wordApp.AutomationSecurity = 3  # msoAutomationSecurityForceDisable
+                                $wordApp.DisplayAlerts      = 0
+                                $wordApp.AutomationSecurity = 3
                             } catch {
                                 $wordComFailed = $true
                                 if ($engineMode -eq 'Office') {
@@ -1062,7 +1114,7 @@ function Start-ConversionBatch {
                                     throw 'Word ha bloquejat o no ha pogut obrir el fitxer (Vista protegida / File Block).'
                                 }
                                 try {
-                                    $doc.SaveAs2([ref]$tempOut, [ref]16) # 16 = wdFormatXMLDocument (.docx)
+                                    $doc.SaveAs2([ref]$tempOut, [ref]16)
                                 } catch {
                                     $doc.SaveAs([ref]$tempOut, [ref]16)
                                 }
@@ -1088,7 +1140,7 @@ function Start-ConversionBatch {
                                 $excelApp.Visible            = $false
                                 $excelApp.DisplayAlerts      = $false
                                 $excelApp.AskToUpdateLinks   = $false
-                                $excelApp.AutomationSecurity = 3  # msoAutomationSecurityForceDisable
+                                $excelApp.AutomationSecurity = 3
                             } catch {
                                 $excelComFailed = $true
                                 if ($engineMode -eq 'Office') {
@@ -1114,7 +1166,7 @@ function Start-ConversionBatch {
                                 if ($null -eq $wb) {
                                     throw 'Excel ha bloquejat o no ha pogut obrir el fitxer (Vista protegida / File Block).'
                                 }
-                                $wb.SaveAs($tempOut, 51) # 51 = xlOpenXMLWorkbook (.xlsx)
+                                $wb.SaveAs($tempOut, 51)
                                 $converted = $true
                             } catch {
                                 $officeEx = $_.Exception
@@ -1131,7 +1183,6 @@ function Start-ConversionBatch {
                         }
                     }
 
-                    # Avaluació d'error d'Office i decisió de fallback
                     if (-not $converted -and $null -ne $officeEx) {
                         if (Test-IsPasswordError $officeEx) {
                             throw 'Fitxer protegit amb contrasenya.'
@@ -1254,6 +1305,7 @@ $listView.Add_DragDrop($dragDropHandler)
 $listView.Add_Resize({ Resize-ListColumns })
 $form.Add_Shown({
     Update-OutputControlsState
+    Resize-EngineComboBox
     Resize-ListColumns
 })
 
