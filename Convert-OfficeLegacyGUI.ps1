@@ -7,6 +7,8 @@
     - Desar el fitxer en format UTF-8 amb BOM per preservar els accents a PowerShell 5.1.
     - Desa la configuració a %APPDATA%\Convert-OfficeLegacyGUI\Convert-OfficeLegacyGUI.config.json
       (amb fallback a la carpeta de l'executable si no pot escriure a %APPDATA%).
+    - En mode Automàtic: prioritza wordconv.exe / excelcnv.exe per a OLE2 reals, amb fallback
+      a Office COM i LibreOffice; per a falsos .doc/.xls salta directament a COM -> LibreOffice.
 #>
 
 Set-StrictMode -Version Latest
@@ -57,7 +59,7 @@ if ([System.Threading.Thread]::CurrentThread.ApartmentState -ne [System.Threadin
     exit 1
 }
 
-#region Utilitats de rutes, configuració i inspecció de fitxers
+#region Utilitats de rutes, configuració, detecció d'eines i inspecció de fitxers
 
 function Get-AppDirectory {
     if ($PSScriptRoot -and (Test-Path -LiteralPath $PSScriptRoot)) {
@@ -89,7 +91,6 @@ function Initialize-ConfigPath {
             if (-not (Test-Path -LiteralPath $appDataDir)) {
                 [void][System.IO.Directory]::CreateDirectory($appDataDir)
             }
-            # Verifica permisos d'escriptura a %APPDATA%\Convert-OfficeLegacyGUI
             $probePath = Join-Path $appDataDir ('.probe_' + [Guid]::NewGuid().ToString('N'))
             [System.IO.File]::WriteAllText($probePath, '')
             [System.IO.File]::Delete($probePath)
@@ -147,7 +148,6 @@ function Load-Config {
     $cfg = Get-DefaultConfig
     $pathToRead = $script:ConfigPath
 
-    # Migració transparent si existeix un JSON anterior al costat de l'executable
     if (-not (Test-Path -LiteralPath $pathToRead)) {
         $legacyPath = Join-Path $script:AppDir 'Convert-OfficeLegacyGUI.config.json'
         if (($legacyPath -ne $pathToRead) -and (Test-Path -LiteralPath $legacyPath)) {
@@ -168,12 +168,109 @@ function Load-Config {
         } catch { }
     }
 
-    # Crea el fitxer JSON a %APPDATA%\Convert-OfficeLegacyGUI si encara no existeix
     if (-not (Test-Path -LiteralPath $script:ConfigPath)) {
         Save-Config -ConfigData $cfg
     }
 
     return $cfg
+}
+
+function Find-OfficeCliTool {
+    param(
+        [ValidateSet('wordconv.exe', 'excelcnv.exe')]
+        [string]$ToolName
+    )
+
+    $candidateDirs = [System.Collections.Generic.List[string]]::new()
+
+    # 1. Claus App Paths del registre (winword.exe / excel.exe)
+    $hostExe = if ($ToolName -eq 'wordconv.exe') { 'winword.exe' } else { 'excel.exe' }
+    $appPathKeys = @(
+        "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\$hostExe",
+        "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\App Paths\$hostExe",
+        "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\$hostExe"
+    )
+    foreach ($k in $appPathKeys) {
+        try {
+            if (Test-Path -LiteralPath $k) {
+                $props = Get-ItemProperty -LiteralPath $k -ErrorAction SilentlyContinue
+                if ($null -ne $props) {
+                    $pProp = $props.PSObject.Properties['Path']
+                    if ($null -ne $pProp -and -not [string]::IsNullOrWhiteSpace([string]$pProp.Value)) {
+                        $candidateDirs.Add(([string]$pProp.Value).TrimEnd('\'))
+                    }
+                    $defProp = $props.PSObject.Properties['(default)']
+                    if ($null -ne $defProp -and -not [string]::IsNullOrWhiteSpace([string]$defProp.Value)) {
+                        $exePath = ([string]$defProp.Value).Trim('"')
+                        $dir = [System.IO.Path]::GetDirectoryName($exePath)
+                        if ($dir) { $candidateDirs.Add($dir) }
+                    }
+                }
+            }
+        } catch { }
+    }
+
+    # 2. Claus Click-to-Run i InstallRoot d'Office
+    $officeSubApp = if ($ToolName -eq 'wordconv.exe') { 'Word' } else { 'Excel' }
+    $regInstallKeys = @(
+        'HKLM:\SOFTWARE\Microsoft\Office\ClickToRun\Configuration',
+        "HKLM:\SOFTWARE\Microsoft\Office\16.0\$officeSubApp\InstallRoot",
+        "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Office\16.0\$officeSubApp\InstallRoot",
+        "HKLM:\SOFTWARE\Microsoft\Office\15.0\$officeSubApp\InstallRoot",
+        "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Office\15.0\$officeSubApp\InstallRoot",
+        "HKLM:\SOFTWARE\Microsoft\Office\14.0\$officeSubApp\InstallRoot",
+        "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Office\14.0\$officeSubApp\InstallRoot"
+    )
+    foreach ($k in $regInstallKeys) {
+        try {
+            if (Test-Path -LiteralPath $k) {
+                $props = Get-ItemProperty -LiteralPath $k -ErrorAction SilentlyContinue
+                if ($null -ne $props) {
+                    foreach ($propName in @('Path', 'ClientFolder')) {
+                        $pr = $props.PSObject.Properties[$propName]
+                        if ($null -ne $pr -and -not [string]::IsNullOrWhiteSpace([string]$pr.Value)) {
+                            $val = ([string]$pr.Value).TrimEnd('\')
+                            $candidateDirs.Add($val)
+                            $candidateDirs.Add((Join-Path $val 'root\Office16'))
+                            $candidateDirs.Add((Join-Path $val 'Office16'))
+                        }
+                    }
+                }
+            }
+        } catch { }
+    }
+
+    # 3. Directoris habituals d'instal·lació d'Office
+    $roots = @($env:ProgramFiles, ${env:ProgramFiles(x86)}) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+    $relDirs = @(
+        'Microsoft Office\root\Office16',
+        'Microsoft Office\Office16',
+        'Microsoft Office\root\Office15',
+        'Microsoft Office\Office15',
+        'Microsoft Office 15\root\office15',
+        'Microsoft Office\Office14',
+        'Microsoft Office\Office12'
+    )
+    foreach ($r in $roots) {
+        foreach ($rel in $relDirs) {
+            $candidateDirs.Add((Join-Path $r $rel))
+        }
+    }
+
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($d in $candidateDirs) {
+        if ([string]::IsNullOrWhiteSpace($d)) { continue }
+        if ($seen.Add($d)) {
+            $full = Join-Path $d $ToolName
+            if (Test-Path -LiteralPath $full) {
+                return $full
+            }
+        }
+    }
+
+    $cmd = Get-Command $ToolName -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    return $null
 }
 
 function Find-LibreOfficePath {
@@ -187,6 +284,17 @@ function Find-LibreOfficePath {
     $cmd = Get-Command 'soffice.exe' -ErrorAction SilentlyContinue
     if ($cmd) { return $cmd.Source }
     return $null
+}
+
+function Get-DetectedToolsSummary {
+    $found = [System.Collections.Generic.List[string]]::new()
+    if (Find-OfficeCliTool -ToolName 'wordconv.exe') { $found.Add('wordconv') }
+    if (Find-OfficeCliTool -ToolName 'excelcnv.exe') { $found.Add('excelcnv') }
+    if (Find-LibreOfficePath)                        { $found.Add('LibreOffice') }
+    if ($found.Count -eq 0) {
+        return 'Detectats CLI/LO: cap (només Office COM)'
+    }
+    return ('Detectats CLI/LO: ' + ($found -join ', '))
 }
 
 function Release-ComObjectSafe {
@@ -216,6 +324,28 @@ function Remove-MotWFromTempFile {
     try {
         Remove-Item -LiteralPath $TempPath -Stream 'Zone.Identifier' -ErrorAction SilentlyContinue
     } catch { }
+}
+
+function Test-IsValidOoxmlFile {
+    param([string]$Path)
+    if (-not (Test-Path -LiteralPath $Path)) { return $false }
+    $fs = $null
+    try {
+        $fs = New-Object System.IO.FileStream(
+            $Path,
+            [System.IO.FileMode]::Open,
+            [System.IO.FileAccess]::Read,
+            [System.IO.FileShare]::ReadWrite
+        )
+        if ($fs.Length -lt 22) { return $false }
+        $hdr = New-Object byte[] 4
+        $n = $fs.Read($hdr, 0, 4)
+        return ($n -eq 4 -and $hdr[0] -eq 0x50 -and $hdr[1] -eq 0x4B -and $hdr[2] -eq 0x03 -and $hdr[3] -eq 0x04)
+    } catch {
+        return $false
+    } finally {
+        if ($null -ne $fs) { $fs.Dispose() }
+    }
 }
 
 function Get-FileRealFormat {
@@ -305,18 +435,15 @@ function Get-FileRealFormat {
     } catch { }
     $trimmed = $textSample.TrimStart([char]0x00, [char]0x09, [char]0x0A, [char]0x0D, [char]0x20)
 
-    # HTML (molt habitual en exportacions d'ERPs i bancs amb extensió .xls/.doc)
     if ($trimmed -match '^(?i)(<!doctype\s+html|<html\b|<table\b|<head\b|<meta\b|<body\b|<div\b|<style\b)' -or
         ($trimmed.StartsWith('<!--') -and $trimmed -match '(?i)<(html|table|head|meta)\b')) {
         return [PSCustomObject]@{ Code = 'HTML'; Label = 'Fals: HTML'; IsFake = $true; TempExt = '.htm' }
     }
 
-    # XML (SpreadsheetML 2003 / WordprocessingML / XML genèric)
     if ($trimmed -match '^(?i)(<\?xml\b|<workbook\b|<ss:workbook\b|<w:worddocument\b|<worddocument\b)') {
         return [PSCustomObject]@{ Code = 'XML'; Label = 'Fals: XML'; IsFake = $true; TempExt = '.xml' }
     }
 
-    # Comprovació de text pla / CSV
     $suspiciousBytes = 0
     $sampleLen = $read - $offset
     if ($sampleLen -gt 0 -and -not $isUtf16) {
@@ -392,8 +519,8 @@ $cfg = Load-Config
 
 $form = New-Object System.Windows.Forms.Form
 $form.Text          = 'Conversor DOC/XLS a DOCX/XLSX'
-$form.Size          = New-Object System.Drawing.Size(980, 660)
-$form.MinimumSize   = New-Object System.Drawing.Size(780, 540)
+$form.Size          = New-Object System.Drawing.Size(1000, 670)
+$form.MinimumSize   = New-Object System.Drawing.Size(800, 550)
 $form.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterScreen
 $form.Font          = New-Object System.Drawing.Font('Segoe UI', 9.5)
 $form.AutoScaleMode = [System.Windows.Forms.AutoScaleMode]::Font
@@ -476,7 +603,7 @@ $colFile   = $listView.Columns.Add('Fitxer', 220)
 $colType   = $listView.Columns.Add('Ext.', 55)
 $colReal   = $listView.Columns.Add('Format real', 165)
 $colFolder = $listView.Columns.Add('Carpeta origen', 260)
-$colStatus = $listView.Columns.Add('Estat', 220)
+$colStatus = $listView.Columns.Add('Estat', 240)
 
 $listContainer.Controls.Add($lblHint, 0, 0)
 $listContainer.Controls.Add($listView, 0, 1)
@@ -565,18 +692,26 @@ $lblEngine.Margin   = New-Object System.Windows.Forms.Padding(0, 6, 6, 0)
 
 $cmbEngine = New-Object System.Windows.Forms.ComboBox
 $cmbEngine.DropDownStyle = [System.Windows.Forms.ComboBoxStyle]::DropDownList
-$cmbEngine.Width         = 420
-$cmbEngine.DropDownWidth = 420
-[void]$cmbEngine.Items.Add('Automàtic (Office -> Fallback LibreOffice)')
+$cmbEngine.Width         = 440
+$cmbEngine.DropDownWidth = 440
+[void]$cmbEngine.Items.Add('Automàtic (CLI OLE2 -> Office COM -> LibreOffice)')
+[void]$cmbEngine.Items.Add('Només Office CLI (wordconv / excelcnv)')
 [void]$cmbEngine.Items.Add('Només Microsoft Office (COM)')
 [void]$cmbEngine.Items.Add('Només LibreOffice (Headless)')
 switch ($cfg.Engine) {
-    'Office'      { $cmbEngine.SelectedIndex = 1 }
-    'LibreOffice' { $cmbEngine.SelectedIndex = 2 }
+    'OfficeCLI'   { $cmbEngine.SelectedIndex = 1 }
+    'Office'      { $cmbEngine.SelectedIndex = 2 }
+    'LibreOffice' { $cmbEngine.SelectedIndex = 3 }
     default       { $cmbEngine.SelectedIndex = 0 }
 }
 
-$enginePanel.Controls.AddRange(@($lblEngine, $cmbEngine))
+$lblDetectedTools = New-Object System.Windows.Forms.Label
+$lblDetectedTools.Text      = Get-DetectedToolsSummary
+$lblDetectedTools.AutoSize  = $true
+$lblDetectedTools.ForeColor = [System.Drawing.Color]::DimGray
+$lblDetectedTools.Margin    = New-Object System.Windows.Forms.Padding(10, 6, 0, 0)
+
+$enginePanel.Controls.AddRange(@($lblEngine, $cmbEngine, $lblDetectedTools))
 $optGrid.Controls.Add($enginePanel, 0, 3)
 $optGrid.SetColumnSpan($enginePanel, 3)
 
@@ -658,18 +793,18 @@ function Resize-EngineComboBox {
         }
     }
     $arrowWidth  = [System.Windows.Forms.SystemInformation]::VerticalScrollBarWidth
-    $targetWidth = [Math]::Max(420, $maxTextWidth + $arrowWidth + 28)
+    $targetWidth = [Math]::Max(440, $maxTextWidth + $arrowWidth + 28)
     $cmbEngine.Width         = $targetWidth
     $cmbEngine.DropDownWidth = $targetWidth
 }
 
 function Resize-ListColumns {
-    $w = [Math]::Max(480, $listView.ClientSize.Width - 4)
-    $colFile.Width   = [int]($w * 0.24)
+    $w = [Math]::Max(500, $listView.ClientSize.Width - 4)
+    $colFile.Width   = [int]($w * 0.23)
     $colType.Width   = [int]($w * 0.06)
-    $colReal.Width   = [int]($w * 0.17)
+    $colReal.Width   = [int]($w * 0.16)
     $colFolder.Width = [int]($w * 0.27)
-    $colStatus.Width = [int]($w * 0.26)
+    $colStatus.Width = [int]($w * 0.28)
 }
 
 function Add-PathsToQueue {
@@ -792,8 +927,9 @@ function Set-UiBusy {
 
 function Get-SelectedEngineKey {
     switch ($cmbEngine.SelectedIndex) {
-        1 { return 'Office' }
-        2 { return 'LibreOffice' }
+        1 { return 'OfficeCLI' }
+        2 { return 'Office' }
+        3 { return 'LibreOffice' }
         default { return 'Auto' }
     }
 }
@@ -811,7 +947,59 @@ function Save-CurrentConfig {
 
 #endregion
 
-#region Motors de conversió (Office COM + LibreOffice Headless)
+#region Motors de conversió (Office CLI + Office COM + LibreOffice Headless)
+
+function Convert-TempFileWithOfficeCli {
+    param(
+        [string]$ToolPath,
+        [string]$DeclaredExt,
+        [string]$TempInputPath,
+        [string]$TempOutputPath,
+        [int]$TimeoutSeconds = 90
+    )
+
+    if (Test-Path -LiteralPath $TempOutputPath) {
+        Remove-Item -LiteralPath $TempOutputPath -Force -ErrorAction SilentlyContinue
+    }
+
+    $argList = if ($DeclaredExt -eq '.doc') {
+        @('-oice', '-nme', $TempInputPath, $TempOutputPath)
+    } else {
+        @('-oice', $TempInputPath, $TempOutputPath)
+    }
+
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName        = $ToolPath
+    $psi.Arguments       = (($argList | ForEach-Object {
+        if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ }
+    }) -join ' ')
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow  = $true
+    $psi.WindowStyle     = [System.Diagnostics.ProcessWindowStyle]::Hidden
+
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    $sw   = [System.Diagnostics.Stopwatch]::StartNew()
+    try {
+        while (-not $proc.WaitForExit(100)) {
+            [System.Windows.Forms.Application]::DoEvents()
+            if ($script:CancelRequested) {
+                try { $proc.Kill() } catch { }
+                throw "Cancel·lat per l'usuari."
+            }
+            if ($sw.Elapsed.TotalSeconds -ge $TimeoutSeconds) {
+                try { $proc.Kill() } catch { }
+                throw "Temps excedit (${TimeoutSeconds}s) a $([System.IO.Path]::GetFileName($ToolPath))."
+            }
+        }
+
+        if (-not (Test-IsValidOoxmlFile -Path $TempOutputPath)) {
+            throw "$([System.IO.Path]::GetFileName($ToolPath)) no ha generat un fitxer vàlid (codi $($proc.ExitCode))."
+        }
+    } finally {
+        $sw.Stop()
+        if ($null -ne $proc) { $proc.Dispose() }
+    }
+}
 
 function Invoke-LibreOfficeAttempt {
     param(
@@ -820,7 +1008,8 @@ function Invoke-LibreOfficeAttempt {
         [string]$TempInputPath,
         [string]$OutDir,
         [string]$TargetFormat,
-        [string]$InFilter
+        [string]$InFilter,
+        [int]$TimeoutSeconds = 120
     )
 
     $profileUri = 'file:///' + ($ProfileDir.TrimEnd('\') -replace '\\', '/')
@@ -840,30 +1029,43 @@ function Invoke-LibreOfficeAttempt {
     $argList.Add($TempInputPath)
 
     $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName               = $SofficePath
-    $psi.Arguments              = (($argList | ForEach-Object { '"' + ($_ -replace '"', '\"') + '"' }) -join ' ')
-    $psi.UseShellExecute        = $false
-    $psi.CreateNoWindow         = $true
-    $psi.RedirectStandardError  = $true
-    $psi.RedirectStandardOutput = $true
+    $psi.FileName              = $SofficePath
+    $psi.Arguments             = (($argList | ForEach-Object { '"' + ($_ -replace '"', '\"') + '"' }) -join ' ')
+    $psi.UseShellExecute       = $false
+    $psi.CreateNoWindow        = $true
+    $psi.RedirectStandardError = $true
 
-    $proc = [System.Diagnostics.Process]::Start($psi)
-    while (-not $proc.WaitForExit(100)) {
-        [System.Windows.Forms.Application]::DoEvents()
-        if ($script:CancelRequested) {
-            try { $proc.Kill() } catch { }
-            throw "Cancel·lat per l'usuari."
+    $proc    = [System.Diagnostics.Process]::Start($psi)
+    $errTask = $proc.StandardError.ReadToEndAsync()
+    $sw      = [System.Diagnostics.Stopwatch]::StartNew()
+    try {
+        while (-not $proc.WaitForExit(100)) {
+            [System.Windows.Forms.Application]::DoEvents()
+            if ($script:CancelRequested) {
+                try { $proc.Kill() } catch { }
+                throw "Cancel·lat per l'usuari."
+            }
+            if ($sw.Elapsed.TotalSeconds -ge $TimeoutSeconds) {
+                try { $proc.Kill() } catch { }
+                throw "Temps excedit (${TimeoutSeconds}s) a LibreOffice."
+            }
         }
-    }
 
-    $expected = Join-Path $OutDir ([System.IO.Path]::GetFileNameWithoutExtension($TempInputPath) + '.' + $TargetFormat)
-    $stderr   = $proc.StandardError.ReadToEnd().Trim()
+        $stderr = ''
+        try {
+            if ($errTask.Wait(2000)) { $stderr = $errTask.Result.Trim() }
+        } catch { }
 
-    return [PSCustomObject]@{
-        Success    = ((Test-Path -LiteralPath $expected) -and ((Get-Item -LiteralPath $expected).Length -gt 0))
-        OutputPath = $expected
-        ExitCode   = $proc.ExitCode
-        StdErr     = $stderr
+        $expected = Join-Path $OutDir ([System.IO.Path]::GetFileNameWithoutExtension($TempInputPath) + '.' + $TargetFormat)
+        return [PSCustomObject]@{
+            Success    = (Test-IsValidOoxmlFile -Path $expected)
+            OutputPath = $expected
+            ExitCode   = $proc.ExitCode
+            StdErr     = $stderr
+        }
+    } finally {
+        $sw.Stop()
+        if ($null -ne $proc) { $proc.Dispose() }
     }
 }
 
@@ -967,8 +1169,10 @@ function Start-ConversionBatch {
 
     Save-CurrentConfig
 
-    $engineMode  = Get-SelectedEngineKey
-    $sofficePath = Find-LibreOfficePath
+    $engineMode   = Get-SelectedEngineKey
+    $wordConvPath = Find-OfficeCliTool -ToolName 'wordconv.exe'
+    $excelCnvPath = Find-OfficeCliTool -ToolName 'excelcnv.exe'
+    $sofficePath  = Find-LibreOfficePath
 
     if ($engineMode -eq 'LibreOffice' -and -not $sofficePath) {
         [System.Windows.Forms.MessageBox]::Show(
@@ -980,14 +1184,26 @@ function Start-ConversionBatch {
         return
     }
 
+    if ($engineMode -eq 'OfficeCLI' -and (-not $wordConvPath) -and (-not $excelCnvPath)) {
+        [System.Windows.Forms.MessageBox]::Show(
+            "No s'han trobat wordconv.exe ni excelcnv.exe a les carpetes d'Office.",
+            'Motor no disponible',
+            [System.Windows.Forms.MessageBoxButtons]::OK,
+            [System.Windows.Forms.MessageBoxIcon]::Error
+        ) | Out-Null
+        return
+    }
+
     $script:CancelRequested = $false
     Set-UiBusy -Busy $true
 
-    $total         = $listView.Items.Count
-    $okCount       = 0
-    $fallbackCount = 0
-    $skipCount     = 0
-    $errCount      = 0
+    $total     = $listView.Items.Count
+    $okCount   = 0
+    $cliCount  = 0
+    $comCount  = 0
+    $loCount   = 0
+    $skipCount = 0
+    $errCount  = 0
 
     $progressBar.Minimum = 0
     $progressBar.Maximum = $total
@@ -1002,14 +1218,14 @@ function Start-ConversionBatch {
 
     $wordApp        = $null
     $excelApp       = $null
-    $wordComFailed  = ($engineMode -eq 'LibreOffice')
-    $excelComFailed = ($engineMode -eq 'LibreOffice')
+    $wordComFailed  = ($engineMode -in @('OfficeCLI', 'LibreOffice'))
+    $excelComFailed = ($engineMode -in @('OfficeCLI', 'LibreOffice'))
 
     try {
         for ($i = 0; $i -lt $total; $i++) {
             [System.Windows.Forms.Application]::DoEvents()
             if ($script:CancelRequested) {
-                $lblStatus.Text = "Procés aturat ($okCount OK, $fallbackCount fallback LO, $skipCount omesos, $errCount errors)."
+                $lblStatus.Text = "Procés aturat ($okCount OK, $skipCount omesos, $errCount errors)."
                 break
             }
 
@@ -1066,8 +1282,15 @@ function Start-ConversionBatch {
             $tempIn  = Join-Path $workDir ('in' + $realFormat.TempExt)
             $tempOut = Join-Path $workDir ('out.' + $targetFormat)
 
-            $usedFallback   = $false
-            $fallbackReason = ''
+            $cliToolPath = if ($ext -eq '.doc') { $wordConvPath } else { $excelCnvPath }
+            $cliToolName = if ($ext -eq '.doc') { 'wordconv' } else { 'excelcnv' }
+            $isRealOle2  = ($realFormat.Code -eq 'OLE2')
+
+            $converted       = $false
+            $isFallback      = $false
+            $usedEngineLabel = ''
+            $cliFailedReason = ''
+            $comFailedReason = ''
 
             try {
                 Get-ChildItem -LiteralPath $workDir -Force -ErrorAction SilentlyContinue |
@@ -1085,10 +1308,37 @@ function Start-ConversionBatch {
                     Remove-MotWFromTempFile -TempPath $tempIn
                 }
 
-                $converted = $false
+                # --- Nivell 1: Office CLI (prioritari per a OLE2 reals en mode Automàtic, o exclusiu en OfficeCLI) ---
+                $shouldTryCli = ($engineMode -eq 'OfficeCLI') -or ($engineMode -eq 'Auto' -and $isRealOle2 -and $null -ne $cliToolPath)
+                if ($shouldTryCli) {
+                    if (-not $cliToolPath) {
+                        throw "No s'ha trobat $cliToolName.exe al sistema."
+                    }
 
-                # --- Intent 1: Microsoft Office COM ---
-                if ($engineMode -ne 'LibreOffice') {
+                    $item.SubItems[4].Text = "Convertint ($cliToolName)..."
+                    [System.Windows.Forms.Application]::DoEvents()
+
+                    try {
+                        Convert-TempFileWithOfficeCli `
+                            -ToolPath       $cliToolPath `
+                            -DeclaredExt    $ext `
+                            -TempInputPath  $tempIn `
+                            -TempOutputPath $tempOut
+                        $converted       = $true
+                        $usedEngineLabel = "CLI: $cliToolName"
+                        $cliCount++
+                    } catch {
+                        if ($script:CancelRequested -or $engineMode -eq 'OfficeCLI') {
+                            throw
+                        }
+                        $cliFailedReason = 'Error CLI'
+                        $item.SubItems[4].Text = 'Fallback Office COM...'
+                        [System.Windows.Forms.Application]::DoEvents()
+                    }
+                }
+
+                # --- Nivell 2: Microsoft Office COM ---
+                if (-not $converted -and $engineMode -in @('Auto', 'Office')) {
                     $officeEx = $null
 
                     if ($ext -eq '.doc') {
@@ -1117,6 +1367,9 @@ function Start-ConversionBatch {
                                     $doc.SaveAs2([ref]$tempOut, [ref]16)
                                 } catch {
                                     $doc.SaveAs([ref]$tempOut, [ref]16)
+                                }
+                                if (-not (Test-IsValidOoxmlFile -Path $tempOut)) {
+                                    throw 'Word no ha generat un fitxer .docx vàlid.'
                                 }
                                 $converted = $true
                             } catch {
@@ -1167,6 +1420,9 @@ function Start-ConversionBatch {
                                     throw 'Excel ha bloquejat o no ha pogut obrir el fitxer (Vista protegida / File Block).'
                                 }
                                 $wb.SaveAs($tempOut, 51)
+                                if (-not (Test-IsValidOoxmlFile -Path $tempOut)) {
+                                    throw 'Excel no ha generat un fitxer .xlsx vàlid.'
+                                }
                                 $converted = $true
                             } catch {
                                 $officeEx = $_.Exception
@@ -1183,15 +1439,22 @@ function Start-ConversionBatch {
                         }
                     }
 
-                    if (-not $converted -and $null -ne $officeEx) {
+                    if ($converted) {
+                        $comCount++
+                        if ($cliFailedReason) {
+                            $isFallback      = $true
+                            $usedEngineLabel = 'Fallback COM'
+                        } else {
+                            $usedEngineLabel = 'Office COM'
+                        }
+                    } elseif ($null -ne $officeEx) {
                         if (Test-IsPasswordError $officeEx) {
                             throw 'Fitxer protegit amb contrasenya.'
                         }
                         $isBlocked = Test-IsFileBlockOrPolicyError $officeEx
                         if ($engineMode -eq 'Auto' -and $sofficePath) {
-                            $usedFallback   = $true
-                            $fallbackReason = if ($isBlocked) { 'File Block' } else { 'Error Office' }
-                            $item.SubItems[4].Text = "Fallback LibreOffice ($fallbackReason)..."
+                            $comFailedReason = if ($isBlocked) { 'File Block' } else { 'Error Office' }
+                            $item.SubItems[4].Text = "Fallback LibreOffice ($comFailedReason)..."
                             [System.Windows.Forms.Application]::DoEvents()
                         } else {
                             if ($isBlocked -and $engineMode -eq 'Auto' -and -not $sofficePath) {
@@ -1202,10 +1465,10 @@ function Start-ConversionBatch {
                     }
                 }
 
-                # --- Intent 2: LibreOffice (mode directe o fallback automàtic) ---
-                if (-not $converted) {
+                # --- Nivell 3: LibreOffice Headless (mode directe o fallback final) ---
+                if (-not $converted -and $engineMode -in @('Auto', 'LibreOffice')) {
                     if (-not $sofficePath) {
-                        throw 'Ni Microsoft Office ni LibreOffice estan disponibles.'
+                        throw 'Cap motor disponible (Office CLI, Office COM ni LibreOffice).'
                     }
                     Convert-TempFileWithLibreOffice `
                         -SofficePath    $sofficePath `
@@ -1216,21 +1479,29 @@ function Start-ConversionBatch {
                         -RealFormatCode $realFormat.Code `
                         -TargetFormat   $targetFormat
                     $converted = $true
+                    $loCount++
+
+                    if ($engineMode -eq 'Auto') {
+                        $isFallback = $true
+                        $fbReason   = if ($comFailedReason) { $comFailedReason } elseif ($cliFailedReason) { $cliFailedReason } else { 'Sense Office' }
+                        $usedEngineLabel = "Fallback LO: $fbReason"
+                    } else {
+                        $usedEngineLabel = 'LibreOffice'
+                    }
                 }
 
-                if (-not (Test-Path -LiteralPath $tempOut) -or (Get-Item -LiteralPath $tempOut).Length -eq 0) {
+                if (-not $converted -or -not (Test-IsValidOoxmlFile -Path $tempOut)) {
                     throw "No s'ha generat cap fitxer de sortida vàlid."
                 }
 
                 Copy-FileToDestination -TempSource $tempOut -FinalDest $destPath
 
-                if ($usedFallback) {
-                    $item.SubItems[4].Text = "OK (Fallback LO: $fallbackReason)"
+                if ($isFallback) {
+                    $item.SubItems[4].Text = "OK ($usedEngineLabel)"
                     $item.ForeColor        = [System.Drawing.Color]::Teal
-                    $fallbackCount++
                 } else {
-                    $suffix = if ($realFormat.IsFake) { " ($($realFormat.Label))" } else { '' }
-                    $item.SubItems[4].Text = "OK$suffix"
+                    $extraFmt = if ($realFormat.IsFake) { " - $($realFormat.Label)" } else { '' }
+                    $item.SubItems[4].Text = "OK ($usedEngineLabel$extraFmt)"
                     $item.ForeColor        = [System.Drawing.Color]::DarkGreen
                 }
                 $okCount++
@@ -1247,8 +1518,7 @@ function Start-ConversionBatch {
         }
 
         if (-not $script:CancelRequested) {
-            $fbText = if ($fallbackCount -gt 0) { " ($fallbackCount via LibreOffice)" } else { '' }
-            $lblStatus.Text = "Completat: $okCount convertit(s)$fbText, $skipCount omès/omesos, $errCount error(s)."
+            $lblStatus.Text = "Completat: $okCount OK ($cliCount CLI, $comCount COM, $loCount LO), $skipCount omès/omesos, $errCount error(s)."
         }
     } finally {
         if ($null -ne $wordApp) {
