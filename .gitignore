@@ -14,3 +14,4 @@ crash.log
 
 # For built boxes
 *.box
+Convert-OfficeLegacyGUI.ps2exe.json
