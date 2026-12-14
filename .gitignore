@@ -15,3 +15,8 @@ crash.log
 # For built boxes
 *.box
 Convert-OfficeLegacyGUI.ps2exe.json
+
+# Carpeta local d'executables (només per adjuntar a Releases)
+dist/
+*.exe
+*.zip
