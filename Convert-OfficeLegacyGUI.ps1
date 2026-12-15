@@ -3,12 +3,10 @@
 .SYNOPSIS
     Conversor gràfic de fitxers .doc i .xls a .docx i .xlsx amb Drag & Drop.
 .NOTES
-    - Compatible amb execució directa (.ps1) i compilació amb ps2exe (-noConsole -STA -DPIAware).
+    - Compatible amb execució directa (.ps1) i compilació amb ps2exe (-noConsole -STA).
     - Desar el fitxer en format UTF-8 amb BOM per preservar els accents a PowerShell 5.1.
-    - Desa la configuració a %APPDATA%\Convert-OfficeLegacyGUI\Convert-OfficeLegacyGUI.config.json
-      (amb fallback a la carpeta de l'executable si no pot escriure a %APPDATA%).
-    - En mode Automàtic: prioritza wordconv.exe / excelcnv.exe per a OLE2 reals, amb fallback
-      a Office COM i LibreOffice; per a falsos .doc/.xls salta directament a COM -> LibreOffice.
+    - Desa la configuració únicament al fitxer local Convert-OfficeLegacyGUI.config.json
+      (dins la mateixa carpeta de l'script/executable), sense tocar %APPDATA%.
 #>
 
 Set-StrictMode -Version Latest
@@ -17,34 +15,6 @@ $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
-# Activació nativa Per-Monitor High-DPI abans de crear cap control WinForms
-if (-not ([System.Management.Automation.PSTypeName]'DpiAwarenessHelper').Type) {
-    Add-Type -TypeDefinition @"
-using System;
-using System.Runtime.InteropServices;
-
-public static class DpiAwarenessHelper {
-    [DllImport("user32.dll")]
-    private static extern bool SetProcessDpiAwarenessContext(IntPtr value);
-
-    [DllImport("user32.dll")]
-    private static extern bool SetProcessDPIAware();
-
-    public static void Enable() {
-        try {
-            // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
-            if (!SetProcessDpiAwarenessContext(new IntPtr(-4))) {
-                SetProcessDPIAware();
-            }
-        } catch {
-            try { SetProcessDPIAware(); } catch { }
-        }
-    }
-}
-"@
-}
-
-[DpiAwarenessHelper]::Enable()
 [System.Windows.Forms.Application]::EnableVisualStyles()
 [System.Windows.Forms.Application]::SetCompatibleTextRenderingDefault($false)
 
@@ -77,32 +47,8 @@ function Get-AppDirectory {
     return [System.AppDomain]::CurrentDomain.BaseDirectory.TrimEnd('\')
 }
 
-function Initialize-ConfigPath {
-    param([string]$FallbackDir)
-
-    $fileName = 'Convert-OfficeLegacyGUI.config.json'
-    try {
-        $appDataRoot = [System.Environment]::GetFolderPath([System.Environment+SpecialFolder]::ApplicationData)
-        if ([string]::IsNullOrWhiteSpace($appDataRoot)) {
-            $appDataRoot = $env:APPDATA
-        }
-        if (-not [string]::IsNullOrWhiteSpace($appDataRoot)) {
-            $appDataDir = Join-Path $appDataRoot 'Convert-OfficeLegacyGUI'
-            if (-not (Test-Path -LiteralPath $appDataDir)) {
-                [void][System.IO.Directory]::CreateDirectory($appDataDir)
-            }
-            $probePath = Join-Path $appDataDir ('.probe_' + [Guid]::NewGuid().ToString('N'))
-            [System.IO.File]::WriteAllText($probePath, '')
-            [System.IO.File]::Delete($probePath)
-            return (Join-Path $appDataDir $fileName)
-        }
-    } catch { }
-
-    return (Join-Path $FallbackDir $fileName)
-}
-
 $script:AppDir          = Get-AppDirectory
-$script:ConfigPath      = Initialize-ConfigPath -FallbackDir $script:AppDir
+$script:ConfigPath      = Join-Path $script:AppDir 'Convert-OfficeLegacyGUI.config.json'
 $script:AddedPaths      = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
 $script:IsConverting    = $false
 $script:CancelRequested = $false
@@ -135,10 +81,6 @@ function Get-JsonPropertyValue {
 function Save-Config {
     param([System.Collections.IDictionary]$ConfigData)
     try {
-        $parentDir = [System.IO.Path]::GetDirectoryName($script:ConfigPath)
-        if ($parentDir -and -not (Test-Path -LiteralPath $parentDir)) {
-            [void][System.IO.Directory]::CreateDirectory($parentDir)
-        }
         $json = $ConfigData | ConvertTo-Json -Depth 3
         [System.IO.File]::WriteAllText($script:ConfigPath, $json, [System.Text.UTF8Encoding]::new($false))
     } catch { }
@@ -146,18 +88,9 @@ function Save-Config {
 
 function Load-Config {
     $cfg = Get-DefaultConfig
-    $pathToRead = $script:ConfigPath
-
-    if (-not (Test-Path -LiteralPath $pathToRead)) {
-        $legacyPath = Join-Path $script:AppDir 'Convert-OfficeLegacyGUI.config.json'
-        if (($legacyPath -ne $pathToRead) -and (Test-Path -LiteralPath $legacyPath)) {
-            $pathToRead = $legacyPath
-        }
-    }
-
-    if (Test-Path -LiteralPath $pathToRead) {
+    if (Test-Path -LiteralPath $script:ConfigPath) {
         try {
-            $raw  = Get-Content -LiteralPath $pathToRead -Raw -Encoding UTF8
+            $raw  = Get-Content -LiteralPath $script:ConfigPath -Raw -Encoding UTF8
             $json = $raw | ConvertFrom-Json
             $cfg.OutputMode        = [string](Get-JsonPropertyValue $json 'OutputMode'        $cfg.OutputMode)
             $cfg.CommonFolder      = [string](Get-JsonPropertyValue $json 'CommonFolder'      $cfg.CommonFolder)
@@ -167,11 +100,6 @@ function Load-Config {
             $cfg.Engine            = [string](Get-JsonPropertyValue $json 'Engine'            $cfg.Engine)
         } catch { }
     }
-
-    if (-not (Test-Path -LiteralPath $script:ConfigPath)) {
-        Save-Config -ConfigData $cfg
-    }
-
     return $cfg
 }
 
