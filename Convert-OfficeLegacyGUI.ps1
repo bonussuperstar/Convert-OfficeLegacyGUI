@@ -1,10 +1,12 @@
 ﻿#requires -Version 5.1
 <#
 .SYNOPSIS
-    Conversor gràfic de fitxers .doc i .xls a .docx i .xlsx amb Drag & Drop.
+    Conversor gràfic de fitxers .doc i .xls a .docx i .xlsx amb Mode fàcil (Drag & Drop) i Mode avançat.
 .NOTES
     - Compatible amb execució directa (.ps1) i compilació amb ps2exe (-noConsole -STA).
     - Desar el fitxer en format UTF-8 amb BOM per preservar els accents a PowerShell 5.1.
+    - S'obre sempre en Mode fàcil per defecte: arrossegar fitxers/carpetes els converteix a l'instant
+      a la mateixa carpeta. Inclou botó per commutar al Mode avançat.
     - Desa la configuració únicament al fitxer local Convert-OfficeLegacyGUI.config.json
       (dins la mateixa carpeta de l'script/executable), sense tocar %APPDATA%.
 #>
@@ -19,7 +21,7 @@ Add-Type -AssemblyName System.Drawing
 [System.Windows.Forms.Application]::SetCompatibleTextRenderingDefault($false)
 
 # Comprovació de fil STA (necessari per Drag & Drop i COM)
-if ([System.Threading.Thread]::CurrentThread.ApartmentState -ne [System.Threading.ApartmentState]::STA) {
+if ([System.Threading.Thread]::CurrentThread.ApartmentState -ne [System.Threading.Thread]::STA) {
     [System.Windows.Forms.MessageBox]::Show(
         "Aquest script s'ha d'executar en mode STA (powershell.exe -STA o ps2exe -STA).",
         "Error d'execució",
@@ -47,11 +49,14 @@ function Get-AppDirectory {
     return [System.AppDomain]::CurrentDomain.BaseDirectory.TrimEnd('\')
 }
 
-$script:AppDir          = Get-AppDirectory
-$script:ConfigPath      = Join-Path $script:AppDir 'Convert-OfficeLegacyGUI.config.json'
-$script:AddedPaths      = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
-$script:IsConverting    = $false
-$script:CancelRequested = $false
+$script:AppDir           = Get-AppDirectory
+$script:ConfigPath       = Join-Path $script:AppDir 'Convert-OfficeLegacyGUI.config.json'
+$script:AddedPaths       = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+$script:IsConverting     = $false
+$script:CancelRequested  = $false
+$script:CurrentMode      = 'Easy'
+$script:IsDragOverEasy   = $false
+$script:LastEasyDestDir  = ''
 
 function Get-DefaultConfig {
     return [ordered]@{
@@ -441,38 +446,177 @@ function Test-IsComDisconnected {
 
 #endregion
 
-#region Construcció de la GUI
+#region Construcció de la GUI (Mode fàcil + Mode avançat)
 
 $cfg = Load-Config
 
 $form = New-Object System.Windows.Forms.Form
-$form.Text          = 'Conversor DOC/XLS a DOCX/XLSX'
-$form.Size          = New-Object System.Drawing.Size(1000, 670)
-$form.MinimumSize   = New-Object System.Drawing.Size(800, 550)
+$form.Text          = 'Conversor DOC/XLS a DOCX/XLSX — Mode fàcil'
+$form.Size          = New-Object System.Drawing.Size(560, 380)
+$form.MinimumSize   = New-Object System.Drawing.Size(460, 320)
 $form.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterScreen
 $form.Font          = New-Object System.Drawing.Font('Segoe UI', 9.5)
 $form.AutoScaleMode = [System.Windows.Forms.AutoScaleMode]::Font
 $form.AllowDrop     = $true
-$form.Padding       = New-Object System.Windows.Forms.Padding(10)
+$form.Padding       = New-Object System.Windows.Forms.Padding(12)
 
+# ==============================================================================
+# VISTA 1: MODE FÀCIL (per defecte)
+# ==============================================================================
+$easyLayout = New-Object System.Windows.Forms.TableLayoutPanel
+$easyLayout.Dock        = [System.Windows.Forms.DockStyle]::Fill
+$easyLayout.ColumnCount = 1
+$easyLayout.RowCount    = 3
+[void]$easyLayout.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+[void]$easyLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
+[void]$easyLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+[void]$easyLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
+
+# --- Capçalera Mode fàcil ---
+$easyHeader = New-Object System.Windows.Forms.TableLayoutPanel
+$easyHeader.Dock        = [System.Windows.Forms.DockStyle]::Fill
+$easyHeader.AutoSize    = $true
+$easyHeader.ColumnCount = 2
+$easyHeader.RowCount    = 1
+$easyHeader.Margin      = New-Object System.Windows.Forms.Padding(0, 0, 0, 8)
+[void]$easyHeader.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+[void]$easyHeader.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::AutoSize)))
+
+$lblEasyTitle = New-Object System.Windows.Forms.Label
+$lblEasyTitle.Text      = 'Conversió ràpida a la mateixa carpeta'
+$lblEasyTitle.Font      = New-Object System.Drawing.Font('Segoe UI', 10.5, [System.Drawing.FontStyle]::Bold)
+$lblEasyTitle.AutoSize  = $true
+$lblEasyTitle.Anchor    = [System.Windows.Forms.AnchorStyles]::Left
+
+$btnToAdvanced = New-Object System.Windows.Forms.Button
+$btnToAdvanced.Text     = 'Mode avançat'
+$btnToAdvanced.AutoSize = $true
+$btnToAdvanced.Padding  = New-Object System.Windows.Forms.Padding(8, 3, 8, 3)
+$btnToAdvanced.Anchor   = [System.Windows.Forms.AnchorStyles]::Right
+
+$easyHeader.Controls.Add($lblEasyTitle, 0, 0)
+$easyHeader.Controls.Add($btnToAdvanced, 1, 0)
+$easyLayout.Controls.Add($easyHeader, 0, 0)
+
+# --- Zona central d'arrossegament (Drop Zone) ---
+$dropZonePanel = New-Object System.Windows.Forms.Panel
+$dropZonePanel.Dock      = [System.Windows.Forms.DockStyle]::Fill
+$dropZonePanel.AllowDrop = $true
+$dropZonePanel.BackColor = [System.Drawing.Color]::FromArgb(247, 250, 254)
+$dropZonePanel.Cursor    = [System.Windows.Forms.Cursors]::Hand
+$dropZonePanel.Margin    = New-Object System.Windows.Forms.Padding(0, 2, 0, 10)
+
+$dropInnerLayout = New-Object System.Windows.Forms.TableLayoutPanel
+$dropInnerLayout.Dock        = [System.Windows.Forms.DockStyle]::Fill
+$dropInnerLayout.ColumnCount = 1
+$dropInnerLayout.RowCount    = 3
+$dropInnerLayout.BackColor   = [System.Drawing.Color]::Transparent
+$dropInnerLayout.AllowDrop   = $true
+$dropInnerLayout.Padding     = New-Object System.Windows.Forms.Padding(16, 56, 16, 12)
+[void]$dropInnerLayout.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+[void]$dropInnerLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
+[void]$dropInnerLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
+[void]$dropInnerLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+
+$lblDropTitle = New-Object System.Windows.Forms.Label
+$lblDropTitle.Text      = 'Arrossega aquí fitxers .doc / .xls o carpetes'
+$lblDropTitle.Font      = New-Object System.Drawing.Font('Segoe UI', 11.5, [System.Drawing.FontStyle]::Bold)
+$lblDropTitle.ForeColor = [System.Drawing.Color]::FromArgb(28, 78, 138)
+$lblDropTitle.TextAlign = [System.Drawing.ContentAlignment]::MiddleCenter
+$lblDropTitle.Dock      = [System.Windows.Forms.DockStyle]::Top
+$lblDropTitle.AutoSize  = $true
+$lblDropTitle.AllowDrop = $true
+$lblDropTitle.Cursor    = [System.Windows.Forms.Cursors]::Hand
+$lblDropTitle.Margin    = New-Object System.Windows.Forms.Padding(0, 6, 0, 4)
+
+$lblDropSub = New-Object System.Windows.Forms.Label
+$lblDropSub.Text      = "Es convertiran automàticament a .docx / .xlsx a la mateixa carpeta`r`n(o fes clic aquí per seleccionar fitxers)"
+$lblDropSub.Font      = New-Object System.Drawing.Font('Segoe UI', 9.0)
+$lblDropSub.ForeColor = [System.Drawing.Color]::DimGray
+$lblDropSub.TextAlign = [System.Drawing.ContentAlignment]::TopCenter
+$lblDropSub.Dock      = [System.Windows.Forms.DockStyle]::Top
+$lblDropSub.AutoSize  = $true
+$lblDropSub.AllowDrop = $true
+$lblDropSub.Cursor    = [System.Windows.Forms.Cursors]::Hand
+
+$dropInnerLayout.Controls.Add($lblDropTitle, 0, 0)
+$dropInnerLayout.Controls.Add($lblDropSub, 0, 1)
+$dropZonePanel.Controls.Add($dropInnerLayout)
+$easyLayout.Controls.Add($dropZonePanel, 0, 1)
+
+# --- Peu Mode fàcil: progrés, estat i botons ràpids ---
+$easyFooter = New-Object System.Windows.Forms.TableLayoutPanel
+$easyFooter.Dock        = [System.Windows.Forms.DockStyle]::Fill
+$easyFooter.AutoSize    = $true
+$easyFooter.ColumnCount = 1
+$easyFooter.RowCount    = 3
+[void]$easyFooter.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+
+$easyProgressBar = New-Object System.Windows.Forms.ProgressBar
+$easyProgressBar.Dock   = [System.Windows.Forms.DockStyle]::Fill
+$easyProgressBar.Height = 18
+$easyProgressBar.Style  = [System.Windows.Forms.ProgressBarStyle]::Continuous
+
+$lblEasyStatus = New-Object System.Windows.Forms.Label
+$lblEasyStatus.Text     = 'Llest. Arrossega fitxers per iniciar la conversió.'
+$lblEasyStatus.AutoSize = $true
+$lblEasyStatus.Margin   = New-Object System.Windows.Forms.Padding(0, 5, 0, 4)
+
+$easyButtonsBar = New-Object System.Windows.Forms.FlowLayoutPanel
+$easyButtonsBar.Dock          = [System.Windows.Forms.DockStyle]::Fill
+$easyButtonsBar.AutoSize      = $true
+$easyButtonsBar.FlowDirection = [System.Windows.Forms.FlowDirection]::RightToLeft
+$easyButtonsBar.Margin        = New-Object System.Windows.Forms.Padding(0)
+
+$btnEasyStop = New-Object System.Windows.Forms.Button
+$btnEasyStop.Text     = 'Aturar'
+$btnEasyStop.AutoSize = $true
+$btnEasyStop.Padding  = New-Object System.Windows.Forms.Padding(10, 3, 10, 3)
+$btnEasyStop.Enabled  = $false
+
+$btnEasyOpenFolder = New-Object System.Windows.Forms.Button
+$btnEasyOpenFolder.Text     = 'Obrir carpeta'
+$btnEasyOpenFolder.AutoSize = $true
+$btnEasyOpenFolder.Padding  = New-Object System.Windows.Forms.Padding(10, 3, 10, 3)
+$btnEasyOpenFolder.Enabled  = $false
+
+$easyButtonsBar.Controls.AddRange(@($btnEasyStop, $btnEasyOpenFolder))
+
+$easyFooter.Controls.Add($easyProgressBar, 0, 0)
+$easyFooter.Controls.Add($lblEasyStatus, 0, 1)
+$easyFooter.Controls.Add($easyButtonsBar, 0, 2)
+$easyLayout.Controls.Add($easyFooter, 0, 2)
+
+# ==============================================================================
+# VISTA 2: MODE AVANÇAT
+# ==============================================================================
 $rootLayout = New-Object System.Windows.Forms.TableLayoutPanel
 $rootLayout.Dock        = [System.Windows.Forms.DockStyle]::Fill
 $rootLayout.ColumnCount = 1
 $rootLayout.RowCount    = 5
+$rootLayout.Visible     = $false
 [void]$rootLayout.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
 [void]$rootLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
 [void]$rootLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 100)))
 [void]$rootLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
 [void]$rootLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
 [void]$rootLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
-$form.Controls.Add($rootLayout)
 
 # --- Fila 0: Barra superior ---
+$topHeaderGrid = New-Object System.Windows.Forms.TableLayoutPanel
+$topHeaderGrid.Dock        = [System.Windows.Forms.DockStyle]::Fill
+$topHeaderGrid.AutoSize    = $true
+$topHeaderGrid.ColumnCount = 2
+$topHeaderGrid.RowCount    = 1
+$topHeaderGrid.Margin      = New-Object System.Windows.Forms.Padding(0, 0, 0, 6)
+[void]$topHeaderGrid.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+[void]$topHeaderGrid.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::AutoSize)))
+
 $topPanel = New-Object System.Windows.Forms.FlowLayoutPanel
 $topPanel.Dock         = [System.Windows.Forms.DockStyle]::Fill
 $topPanel.AutoSize     = $true
 $topPanel.WrapContents = $true
-$topPanel.Margin       = New-Object System.Windows.Forms.Padding(0, 0, 0, 6)
+$topPanel.Margin       = New-Object System.Windows.Forms.Padding(0)
 
 $btnAddFiles = New-Object System.Windows.Forms.Button
 $btnAddFiles.Text     = 'Afegir fitxers...'
@@ -501,7 +645,16 @@ $chkSubfolders.Checked  = [bool]$cfg.IncludeSubfolders
 $chkSubfolders.Margin   = New-Object System.Windows.Forms.Padding(12, 6, 3, 3)
 
 $topPanel.Controls.AddRange(@($btnAddFiles, $btnAddFolder, $btnRemoveSel, $btnClear, $chkSubfolders))
-$rootLayout.Controls.Add($topPanel, 0, 0)
+
+$btnToEasy = New-Object System.Windows.Forms.Button
+$btnToEasy.Text     = 'Mode fàcil'
+$btnToEasy.AutoSize = $true
+$btnToEasy.Padding  = New-Object System.Windows.Forms.Padding(8, 3, 8, 3)
+$btnToEasy.Anchor   = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Right
+
+$topHeaderGrid.Controls.Add($topPanel, 0, 0)
+$topHeaderGrid.Controls.Add($btnToEasy, 1, 0)
+$rootLayout.Controls.Add($topHeaderGrid, 0, 0)
 
 # --- Fila 1: Llista de fitxers + avís Drag & Drop ---
 $listContainer = New-Object System.Windows.Forms.TableLayoutPanel
@@ -695,9 +848,47 @@ $btnOpenDest.Padding  = New-Object System.Windows.Forms.Padding(10, 5, 10, 5)
 $bottomPanel.Controls.AddRange(@($btnConvert, $btnStop, $btnOpenDest))
 $rootLayout.Controls.Add($bottomPanel, 0, 4)
 
+$form.Controls.Add($easyLayout)
+$form.Controls.Add($rootLayout)
+
 #endregion
 
-#region Funcions d'interfície i gestió de llista
+#region Funcions d'interfície, canvi de mode i gestió de llista
+
+function Keep-FormWithinScreen {
+    $wa = [System.Windows.Forms.Screen]::FromControl($form).WorkingArea
+    $newX = $form.Left
+    $newY = $form.Top
+    if ($newX + $form.Width -gt $wa.Right)  { $newX = [Math]::Max($wa.Left, $wa.Right - $form.Width) }
+    if ($newY + $form.Height -gt $wa.Bottom) { $newY = [Math]::Max($wa.Top, $wa.Bottom - $form.Height) }
+    $form.Location = New-Object System.Drawing.Point($newX, $newY)
+}
+
+function Set-UiMode {
+    param([ValidateSet('Easy', 'Advanced')][string]$Mode)
+    if ($script:IsConverting) { return }
+
+    $script:CurrentMode = $Mode
+    if ($Mode -eq 'Easy') {
+        $rootLayout.Visible = $false
+        $easyLayout.Visible = $true
+        $form.MinimumSize   = New-Object System.Drawing.Size(460, 320)
+        $form.Size          = New-Object System.Drawing.Size(560, 380)
+        $form.Text          = 'Conversor DOC/XLS a DOCX/XLSX — Mode fàcil'
+        $dropZonePanel.Invalidate()
+    } else {
+        $easyLayout.Visible = $false
+        $rootLayout.Visible = $true
+        $form.MinimumSize   = New-Object System.Drawing.Size(800, 550)
+        $form.Size          = New-Object System.Drawing.Size(1000, 670)
+        $form.Text          = 'Conversor DOC/XLS a DOCX/XLSX — Mode avançat'
+        Update-OutputControlsState
+        Resize-EngineComboBox
+        Resize-ListColumns
+        Update-FileCounter
+    }
+    Keep-FormWithinScreen
+}
 
 function Update-OutputControlsState {
     $isCommon = $rbCommonFolder.Checked -and (-not $script:IsConverting)
@@ -735,10 +926,20 @@ function Resize-ListColumns {
     $colStatus.Width = [int]($w * 0.28)
 }
 
+function Find-QueueItemByPath {
+    param([string]$FilePath)
+    foreach ($item in $listView.Items) {
+        if ([string]::Equals([string]$item.Tag.Path, $FilePath, [System.StringComparison]::OrdinalIgnoreCase)) {
+            return $item
+        }
+    }
+    return $null
+}
+
 function Add-PathsToQueue {
     param([string[]]$Paths)
 
-    if (-not $Paths -or $Paths.Count -eq 0) { return }
+    if (-not $Paths -or $Paths.Count -eq 0) { return 0 }
 
     $searchOption = if ($chkSubfolders.Checked) {
         [System.IO.SearchOption]::AllDirectories
@@ -797,6 +998,7 @@ function Add-PathsToQueue {
                         Ext        = $ext
                         RealFormat = $realFormat
                         HasMotW    = $hasMotW
+                        Done       = $false
                     }
                     [void]$lvi.SubItems.Add($type)
                     [void]$lvi.SubItems.Add($realLabel)
@@ -804,6 +1006,15 @@ function Add-PathsToQueue {
                     [void]$lvi.SubItems.Add('Pendent')
                     [void]$listView.Items.Add($lvi)
                     $added++
+                } elseif ($script:CurrentMode -eq 'Easy') {
+                    # Si l'usuari torna a arrossegar un fitxer ja processat en Mode fàcil, el torna a encuar
+                    $existing = Find-QueueItemByPath -FilePath $filePath
+                    if ($null -ne $existing -and $existing.Tag.Done) {
+                        $existing.Tag.Done        = $false
+                        $existing.SubItems[4].Text = 'Pendent'
+                        $existing.ForeColor        = [System.Drawing.SystemColors]::WindowText
+                        $added++
+                    }
                 }
             }
         }
@@ -819,6 +1030,8 @@ function Add-PathsToQueue {
         $extra = if ($notes.Count -gt 0) { " ($($notes -join ', '))" } else { '' }
         $lblStatus.Text = "S'han afegit $added fitxer(s)$extra. Total a la cua: $($listView.Items.Count)."
     }
+
+    return $added
 }
 
 function Remove-SelectedItems {
@@ -850,6 +1063,16 @@ function Set-UiBusy {
     $cmbEngine.Enabled      = -not $Busy
     $btnConvert.Enabled     = -not $Busy
     $btnStop.Enabled        = $Busy
+
+    $btnToAdvanced.Enabled  = -not $Busy
+    $btnToEasy.Enabled      = -not $Busy
+    $btnEasyStop.Enabled    = $Busy
+    if (-not $Busy -and $script:LastEasyDestDir -and (Test-Path -LiteralPath $script:LastEasyDestDir)) {
+        $btnEasyOpenFolder.Enabled = $true
+    } elseif ($Busy) {
+        $btnEasyOpenFolder.Enabled = $false
+    }
+
     Update-OutputControlsState
 }
 
@@ -1050,6 +1273,8 @@ function Convert-TempFileWithLibreOffice {
 }
 
 function Start-ConversionBatch {
+    param([switch]$OnlyPending)
+
     if ($listView.Items.Count -eq 0) {
         [System.Windows.Forms.MessageBox]::Show(
             'Afegeix almenys un fitxer .doc o .xls abans de convertir.',
@@ -1060,8 +1285,9 @@ function Start-ConversionBatch {
         return
     }
 
-    $useCommon = $rbCommonFolder.Checked
-    $commonDir = $txtCommonFolder.Text.Trim()
+    $isEasyMode = ($script:CurrentMode -eq 'Easy')
+    $useCommon  = (-not $isEasyMode) -and $rbCommonFolder.Checked
+    $commonDir  = $txtCommonFolder.Text.Trim()
 
     if ($useCommon) {
         if ([string]::IsNullOrWhiteSpace($commonDir)) {
@@ -1095,9 +1321,12 @@ function Start-ConversionBatch {
         }
     }
 
-    Save-CurrentConfig
+    if (-not $isEasyMode) {
+        Save-CurrentConfig
+    }
 
-    $engineMode   = Get-SelectedEngineKey
+    # En Mode fàcil es fa servir sempre el motor automàtic; en Mode avançat el seleccionat
+    $engineMode   = if ($isEasyMode) { 'Auto' } else { Get-SelectedEngineKey }
     $wordConvPath = Find-OfficeCliTool -ToolName 'wordconv.exe'
     $excelCnvPath = Find-OfficeCliTool -ToolName 'excelcnv.exe'
     $sofficePath  = Find-LibreOfficePath
@@ -1122,20 +1351,44 @@ function Start-ConversionBatch {
         return
     }
 
+    # Si en Mode avançat tots els fitxers ja estaven processats, es reinicia l'estat per tornar-los a convertir
+    if (-not $OnlyPending) {
+        $hasPending = $false
+        foreach ($it in $listView.Items) {
+            if (-not $it.Tag.Done) { $hasPending = $true; break }
+        }
+        if (-not $hasPending) {
+            foreach ($it in $listView.Items) {
+                $it.Tag.Done         = $false
+                $it.SubItems[4].Text = 'Pendent'
+                $it.ForeColor        = [System.Drawing.SystemColors]::WindowText
+            }
+        }
+    }
+
     $script:CancelRequested = $false
     Set-UiBusy -Busy $true
 
-    $total     = $listView.Items.Count
     $okCount   = 0
     $cliCount  = 0
     $comCount  = 0
     $loCount   = 0
     $skipCount = 0
     $errCount  = 0
+    $processed = 0
 
-    $progressBar.Minimum = 0
-    $progressBar.Maximum = $total
-    $progressBar.Value   = 0
+    $pendingTotal = 0
+    foreach ($it in $listView.Items) {
+        if (-not $it.Tag.Done) { $pendingTotal++ }
+    }
+    if ($pendingTotal -lt 1) { $pendingTotal = 1 }
+
+    $progressBar.Minimum     = 0
+    $progressBar.Maximum     = $pendingTotal
+    $progressBar.Value       = 0
+    $easyProgressBar.Minimum = 0
+    $easyProgressBar.Maximum = $pendingTotal
+    $easyProgressBar.Value   = 0
 
     $batchId       = [Guid]::NewGuid().ToString('N').Substring(0, 4)
     $batchTempRoot = Join-Path ([System.IO.Path]::GetTempPath()) "oc_$batchId"
@@ -1150,15 +1403,28 @@ function Start-ConversionBatch {
     $excelComFailed = ($engineMode -in @('OfficeCLI', 'LibreOffice'))
 
     try {
-        for ($i = 0; $i -lt $total; $i++) {
+        for ($i = 0; $i -lt $listView.Items.Count; $i++) {
             [System.Windows.Forms.Application]::DoEvents()
             if ($script:CancelRequested) {
-                $lblStatus.Text = "Procés aturat ($okCount OK, $skipCount omesos, $errCount errors)."
+                $stopMsg = "Procés aturat ($okCount OK, $skipCount omesos, $errCount errors)."
+                $lblStatus.Text     = $stopMsg
+                $lblEasyStatus.Text = $stopMsg
                 break
             }
 
-            $item       = $listView.Items[$i]
-            $meta       = $item.Tag
+            $item = $listView.Items[$i]
+            $meta = $item.Tag
+            if ($meta.Done) { continue }
+
+            # Recalcula el total pendent per si s'han arrossegat més fitxers mentre convertia
+            $remPending = 0
+            for ($j = $i; $j -lt $listView.Items.Count; $j++) {
+                if (-not $listView.Items[$j].Tag.Done) { $remPending++ }
+            }
+            $dynTotal = $processed + $remPending
+            if ($progressBar.Maximum -ne $dynTotal)     { $progressBar.Maximum     = $dynTotal }
+            if ($easyProgressBar.Maximum -ne $dynTotal) { $easyProgressBar.Maximum = $dynTotal }
+
             $srcPath    = [string]$meta.Path
             $ext        = [string]$meta.Ext
             $realFormat = $meta.RealFormat
@@ -1170,36 +1436,50 @@ function Start-ConversionBatch {
             $destPath     = Join-Path $destDir ($baseName + '.' + $targetFormat)
 
             $item.EnsureVisible()
-            $lblStatus.Text = "Processant ($($i + 1)/$total): $([System.IO.Path]::GetFileName($srcPath))"
+            $stepMsg = "Processant ($($processed + 1)/$dynTotal): $([System.IO.Path]::GetFileName($srcPath))"
+            $lblStatus.Text     = $stepMsg
+            $lblEasyStatus.Text = $stepMsg
 
             if (-not (Test-Path -LiteralPath $srcPath)) {
                 $item.SubItems[4].Text = 'Error: fitxer no trobat'
                 $item.ForeColor        = [System.Drawing.Color]::DarkRed
+                $meta.Done             = $true
                 $errCount++
-                $progressBar.Value     = $i + 1
+                $processed++
+                $progressBar.Value     = $processed
+                $easyProgressBar.Value = $processed
                 continue
             }
 
             if ($realFormat.Code -eq 'Empty') {
                 $item.SubItems[4].Text = 'Error: fitxer buit (0 bytes)'
                 $item.ForeColor        = [System.Drawing.Color]::DarkRed
+                $meta.Done             = $true
                 $errCount++
-                $progressBar.Value     = $i + 1
+                $processed++
+                $progressBar.Value     = $processed
+                $easyProgressBar.Value = $processed
                 continue
             }
             if ($realFormat.Code -eq 'PDF') {
                 $item.SubItems[4].Text = 'Error: és un PDF reanomenat'
                 $item.ForeColor        = [System.Drawing.Color]::DarkRed
+                $meta.Done             = $true
                 $errCount++
-                $progressBar.Value     = $i + 1
+                $processed++
+                $progressBar.Value     = $processed
+                $easyProgressBar.Value = $processed
                 continue
             }
 
             if ((Test-Path -LiteralPath $destPath) -and (-not $chkOverwrite.Checked)) {
                 $item.SubItems[4].Text = 'Omès (ja existeix)'
                 $item.ForeColor        = [System.Drawing.Color]::DarkGoldenrod
+                $meta.Done             = $true
                 $skipCount++
-                $progressBar.Value     = $i + 1
+                $processed++
+                $progressBar.Value     = $processed
+                $easyProgressBar.Value = $processed
                 continue
             }
 
@@ -1423,6 +1703,7 @@ function Start-ConversionBatch {
                 }
 
                 Copy-FileToDestination -TempSource $tempOut -FinalDest $destPath
+                $script:LastEasyDestDir = $destDir
 
                 if ($isFallback) {
                     $item.SubItems[4].Text = "OK ($usedEngineLabel)"
@@ -1441,12 +1722,20 @@ function Start-ConversionBatch {
                 $errCount++
             }
 
-            $progressBar.Value = $i + 1
+            $meta.Done = $true
+            $processed++
+            $progressBar.Value     = $processed
+            $easyProgressBar.Value = $processed
             [System.Windows.Forms.Application]::DoEvents()
         }
 
         if (-not $script:CancelRequested) {
             $lblStatus.Text = "Completat: $okCount OK ($cliCount CLI, $comCount COM, $loCount LO), $skipCount omès/omesos, $errCount error(s)."
+            if ($skipCount -gt 0 -and $okCount -eq 0 -and $errCount -eq 0) {
+                $lblEasyStatus.Text = "Omès: $skipCount fitxer(s) ja existien (activa sobreescriptura al Mode avançat)."
+            } else {
+                $lblEasyStatus.Text = "Completat: $okCount convertit(s), $skipCount omès/omesos, $errCount error(s)."
+            }
         }
     } finally {
         if ($null -ne $wordApp) {
@@ -1477,28 +1766,128 @@ function Start-ConversionBatch {
 
 #region Esdeveniments
 
-$dragEnterHandler = {
+function Invoke-IncomingPaths {
+    param([string[]]$Paths)
+
+    $added = Add-PathsToQueue -Paths $Paths
+    if ($script:CurrentMode -eq 'Easy') {
+        if ($added -gt 0) {
+            if (-not $script:IsConverting) {
+                Start-ConversionBatch -OnlyPending
+            }
+        } elseif (-not $script:IsConverting) {
+            $lblEasyStatus.Text = "No s'ha trobat cap fitxer .doc o .xls vàlid."
+        }
+    }
+}
+
+# Dibuix de la vora discontínua i icona vectorial a la Drop Zone del Mode fàcil
+$dropZonePanel.Add_Paint({
     param($sender, $e)
-    if (-not $script:IsConverting -and $e.Data.GetDataPresent([System.Windows.Forms.DataFormats]::FileDrop)) {
+    $g = $e.Graphics
+    $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+
+    $borderColor = if ($script:IsDragOverEasy) {
+        [System.Drawing.Color]::FromArgb(30, 110, 210)
+    } else {
+        [System.Drawing.Color]::FromArgb(145, 175, 210)
+    }
+
+    $rect = New-Object System.Drawing.Rectangle(4, 4, ($sender.ClientSize.Width - 9), ($sender.ClientSize.Height - 9))
+    $pen  = New-Object System.Drawing.Pen($borderColor, 2)
+    $pen.DashStyle = [System.Drawing.Drawing2D.DashStyle]::Dash
+    $g.DrawRectangle($pen, $rect)
+    $pen.Dispose()
+
+    # Icona senzilla de document + fletxa cap avall centrada a la part superior
+    $cx = [int]($sender.ClientSize.Width / 2)
+    $topY = 16
+    $iconPen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(45, 105, 175), 2.2)
+    $g.DrawRectangle($iconPen, $cx - 14, $topY, 28, 34)
+    $g.DrawLine($iconPen, $cx, $topY + 8, $cx, $topY + 25)
+    $g.DrawLine($iconPen, $cx - 6, $topY + 19, $cx, $topY + 25)
+    $g.DrawLine($iconPen, $cx + 6, $topY + 19, $cx, $topY + 25)
+    $iconPen.Dispose()
+})
+
+$easyDragEnterHandler = {
+    param($sender, $e)
+    if ($e.Data.GetDataPresent([System.Windows.Forms.DataFormats]::FileDrop)) {
         $e.Effect = [System.Windows.Forms.DragDropEffects]::Copy
+        if ($script:CurrentMode -eq 'Easy' -and -not $script:IsDragOverEasy) {
+            $script:IsDragOverEasy   = $true
+            $dropZonePanel.BackColor = [System.Drawing.Color]::FromArgb(232, 243, 255)
+            $dropZonePanel.Invalidate()
+        }
     } else {
         $e.Effect = [System.Windows.Forms.DragDropEffects]::None
     }
 }
 
-$dragDropHandler = {
+$easyDragLeaveHandler = {
     param($sender, $e)
-    if ($script:IsConverting) { return }
-    if ($e.Data.GetDataPresent([System.Windows.Forms.DataFormats]::FileDrop)) {
-        $dropped = [string[]]$e.Data.GetData([System.Windows.Forms.DataFormats]::FileDrop)
-        Add-PathsToQueue -Paths $dropped
+    if ($script:IsDragOverEasy) {
+        $script:IsDragOverEasy   = $false
+        $dropZonePanel.BackColor = [System.Drawing.Color]::FromArgb(247, 250, 254)
+        $dropZonePanel.Invalidate()
     }
 }
 
-$form.Add_DragEnter($dragEnterHandler)
-$form.Add_DragDrop($dragDropHandler)
-$listView.Add_DragEnter($dragEnterHandler)
-$listView.Add_DragDrop($dragDropHandler)
+$sharedDragDropHandler = {
+    param($sender, $e)
+    if ($script:IsDragOverEasy) {
+        $script:IsDragOverEasy   = $false
+        $dropZonePanel.BackColor = [System.Drawing.Color]::FromArgb(247, 250, 254)
+        $dropZonePanel.Invalidate()
+    }
+    if ($e.Data.GetDataPresent([System.Windows.Forms.DataFormats]::FileDrop)) {
+        $dropped = [string[]]$e.Data.GetData([System.Windows.Forms.DataFormats]::FileDrop)
+        Invoke-IncomingPaths -Paths $dropped
+    }
+}
+
+# Permet arrossegar a qualsevol punt del formulari o dels panells
+foreach ($ctrl in @($form, $easyLayout, $dropZonePanel, $dropInnerLayout, $lblDropTitle, $lblDropSub, $rootLayout, $listView)) {
+    $ctrl.Add_DragEnter($easyDragEnterHandler)
+    $ctrl.Add_DragDrop($sharedDragDropHandler)
+}
+$dropZonePanel.Add_DragLeave($easyDragLeaveHandler)
+$form.Add_DragLeave($easyDragLeaveHandler)
+
+# Clic a la Drop Zone en Mode fàcil obre el selector de fitxers i els converteix
+$easySelectClickHandler = {
+    if ($script:IsConverting) { return }
+    $ofd = New-Object System.Windows.Forms.OpenFileDialog
+    $ofd.Title       = 'Selecciona fitxers .doc o .xls per convertir'
+    $ofd.Filter      = 'Fitxers Office antics (*.doc;*.xls)|*.doc;*.xls|Documents Word (*.doc)|*.doc|Fulls Excel (*.xls)|*.xls'
+    $ofd.Multiselect = $true
+    if ($ofd.ShowDialog($form) -eq [System.Windows.Forms.DialogResult]::OK) {
+        Invoke-IncomingPaths -Paths $ofd.FileNames
+    }
+    $ofd.Dispose()
+}
+$dropZonePanel.Add_Click($easySelectClickHandler)
+$dropInnerLayout.Add_Click($easySelectClickHandler)
+$lblDropTitle.Add_Click($easySelectClickHandler)
+$lblDropSub.Add_Click($easySelectClickHandler)
+
+# Botons de canvi de mode
+$btnToAdvanced.Add_Click({ Set-UiMode -Mode 'Advanced' })
+$btnToEasy.Add_Click({ Set-UiMode -Mode 'Easy' })
+
+$btnEasyOpenFolder.Add_Click({
+    if ($script:LastEasyDestDir -and (Test-Path -LiteralPath $script:LastEasyDestDir)) {
+        Start-Process explorer.exe -ArgumentList "`"$($script:LastEasyDestDir)`""
+    }
+})
+
+$btnEasyStop.Add_Click({
+    $script:CancelRequested = $true
+    $btnEasyStop.Enabled    = $false
+    $btnStop.Enabled        = $false
+    $lblEasyStatus.Text     = 'Aturant després del fitxer actual...'
+    $lblStatus.Text         = 'Aturant després del fitxer actual...'
+})
 
 $listView.Add_Resize({ Resize-ListColumns })
 $form.Add_Shown({
@@ -1522,7 +1911,7 @@ $btnAddFiles.Add_Click({
     $ofd.Filter      = 'Fitxers Office antics (*.doc;*.xls)|*.doc;*.xls|Documents Word (*.doc)|*.doc|Fulls Excel (*.xls)|*.xls'
     $ofd.Multiselect = $true
     if ($ofd.ShowDialog($form) -eq [System.Windows.Forms.DialogResult]::OK) {
-        Add-PathsToQueue -Paths $ofd.FileNames
+        [void](Add-PathsToQueue -Paths $ofd.FileNames)
     }
     $ofd.Dispose()
 })
@@ -1531,7 +1920,7 @@ $btnAddFolder.Add_Click({
     $fbd = New-Object System.Windows.Forms.FolderBrowserDialog
     $fbd.Description = 'Selecciona una carpeta amb fitxers .doc o .xls'
     if ($fbd.ShowDialog($form) -eq [System.Windows.Forms.DialogResult]::OK) {
-        Add-PathsToQueue -Paths @($fbd.SelectedPath)
+        [void](Add-PathsToQueue -Paths @($fbd.SelectedPath))
     }
     $fbd.Dispose()
 })
@@ -1542,7 +1931,8 @@ $btnClear.Add_Click({
     if ($script:IsConverting) { return }
     $listView.Items.Clear()
     $script:AddedPaths.Clear()
-    $progressBar.Value = 0
+    $progressBar.Value     = 0
+    $easyProgressBar.Value = 0
     Update-FileCounter
 })
 
@@ -1587,12 +1977,16 @@ $btnConvert.Add_Click({ Start-ConversionBatch })
 $btnStop.Add_Click({
     $script:CancelRequested = $true
     $btnStop.Enabled        = $false
+    $btnEasyStop.Enabled    = $false
     $lblStatus.Text         = 'Aturant després del fitxer actual...'
+    $lblEasyStatus.Text     = 'Aturant després del fitxer actual...'
 })
 
 $form.Add_FormClosing({
     $script:CancelRequested = $true
-    Save-CurrentConfig
+    if ($script:CurrentMode -eq 'Advanced') {
+        Save-CurrentConfig
+    }
 })
 
 #endregion
