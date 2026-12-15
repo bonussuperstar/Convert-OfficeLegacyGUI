@@ -21,7 +21,7 @@ Add-Type -AssemblyName System.Drawing
 [System.Windows.Forms.Application]::SetCompatibleTextRenderingDefault($false)
 
 # Comprovació de fil STA (necessari per Drag & Drop i COM)
-if ([System.Threading.Thread]::CurrentThread.ApartmentState -ne [System.Threading.Thread]::STA) {
+if ([System.Threading.Thread]::CurrentThread.GetApartmentState().ToString() -ne 'STA') {
     [System.Windows.Forms.MessageBox]::Show(
         "Aquest script s'ha d'executar en mode STA (powershell.exe -STA o ps2exe -STA).",
         "Error d'execució",
@@ -604,18 +604,19 @@ $rootLayout.Visible     = $false
 
 # --- Fila 0: Barra superior ---
 $topHeaderGrid = New-Object System.Windows.Forms.TableLayoutPanel
-$topHeaderGrid.Dock        = [System.Windows.Forms.DockStyle]::Fill
+$topHeaderGrid.Dock        = [System.Windows.Forms.DockStyle]::Top
 $topHeaderGrid.AutoSize    = $true
 $topHeaderGrid.ColumnCount = 2
 $topHeaderGrid.RowCount    = 1
 $topHeaderGrid.Margin      = New-Object System.Windows.Forms.Padding(0, 0, 0, 6)
 [void]$topHeaderGrid.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
 [void]$topHeaderGrid.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::AutoSize)))
+[void]$topHeaderGrid.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
 
 $topPanel = New-Object System.Windows.Forms.FlowLayoutPanel
-$topPanel.Dock         = [System.Windows.Forms.DockStyle]::Fill
+$topPanel.Dock         = [System.Windows.Forms.DockStyle]::Top
 $topPanel.AutoSize     = $true
-$topPanel.WrapContents = $true
+$topPanel.WrapContents = $false
 $topPanel.Margin       = New-Object System.Windows.Forms.Padding(0)
 
 $btnAddFiles = New-Object System.Windows.Forms.Button
@@ -869,23 +870,31 @@ function Set-UiMode {
     if ($script:IsConverting) { return }
 
     $script:CurrentMode = $Mode
-    if ($Mode -eq 'Easy') {
-        $rootLayout.Visible = $false
-        $easyLayout.Visible = $true
-        $form.MinimumSize   = New-Object System.Drawing.Size(460, 320)
-        $form.Size          = New-Object System.Drawing.Size(560, 380)
-        $form.Text          = 'Conversor DOC/XLS a DOCX/XLSX — Mode fàcil'
-        $dropZonePanel.Invalidate()
-    } else {
-        $easyLayout.Visible = $false
-        $rootLayout.Visible = $true
-        $form.MinimumSize   = New-Object System.Drawing.Size(800, 550)
-        $form.Size          = New-Object System.Drawing.Size(1000, 670)
-        $form.Text          = 'Conversor DOC/XLS a DOCX/XLSX — Mode avançat'
-        Update-OutputControlsState
-        Resize-EngineComboBox
-        Resize-ListColumns
-        Update-FileCounter
+    $form.SuspendLayout()
+    try {
+        if ($Mode -eq 'Easy') {
+            $rootLayout.Visible = $false
+            $easyLayout.Visible = $true
+            $form.MinimumSize   = New-Object System.Drawing.Size(460, 320)
+            $form.Size          = New-Object System.Drawing.Size(560, 380)
+            $form.Text          = 'Conversor DOC/XLS a DOCX/XLSX — Mode fàcil'
+            $dropZonePanel.Invalidate()
+        } else {
+            $easyLayout.Visible = $false
+            $form.MinimumSize   = New-Object System.Drawing.Size(800, 550)
+            $form.Size          = New-Object System.Drawing.Size(1000, 670)
+            $rootLayout.Visible = $true
+            $form.Text          = 'Conversor DOC/XLS a DOCX/XLSX — Mode avançat'
+            Update-OutputControlsState
+            Resize-EngineComboBox
+            Resize-ListColumns
+            Update-FileCounter
+        }
+    } finally {
+        $form.ResumeLayout($true)
+    }
+    if ($Mode -eq 'Advanced') {
+        $rootLayout.PerformLayout()
     }
     Keep-FormWithinScreen
 }
