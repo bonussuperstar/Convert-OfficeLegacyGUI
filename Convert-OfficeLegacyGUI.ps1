@@ -7,6 +7,9 @@
     - Desar el fitxer en format UTF-8 amb BOM per preservar els accents a PowerShell 5.1.
     - S'obre sempre en Mode fàcil per defecte: arrossegar fitxers/carpetes els converteix a l'instant
       a la mateixa carpeta. Inclou botó per commutar al Mode avançat.
+    - Accepta fitxers o carpetes per paràmetres (o arrossegant-los directament sobre el .exe):
+      converteix automàticament i tanca la finestra si tot acaba sense errors; en cas d'error o
+      cancel·lació, manté la finestra oberta.
     - Si el fitxer final ja existeix, demana confirmació a l'usuari (amb opcions de lot si n'hi ha més d'un),
       llevat que estigui marcada la sobreescriptura automàtica al Mode avançat.
     - Inclou rescat binari en PowerShell pur per a fitxers Excel 5.0/95 (BIFF5 / stream Book)
@@ -15,6 +18,11 @@
     - Desa la configuració i el log opcional d'errors únicament a la carpeta local de
       l'script/executable, sense tocar %APPDATA%.
 #>
+
+param(
+    [Parameter(ValueFromRemainingArguments = $true)]
+    [string[]]$InputPaths
+)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -54,6 +62,39 @@ function Get-AppDirectory {
     return [System.AppDomain]::CurrentDomain.BaseDirectory.TrimEnd('\')
 }
 
+function Get-StartupInputPaths {
+    param([string[]]$BoundArgs)
+
+    $paths = New-Object 'System.Collections.Generic.List[string]'
+
+    # En .exe compilat amb ps2exe, llegim els arguments crus del SO per preservar rutes amb comes o apòstrofs
+    $isCompiledExe = $false
+    try {
+        $procPath = [System.Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
+        if ($procPath) {
+            $exeName = [System.IO.Path]::GetFileNameWithoutExtension($procPath)
+            $isCompiledExe = ($exeName -notin @('powershell', 'pwsh', 'powershell_ise'))
+        }
+    } catch { }
+
+    $rawList = if ($isCompiledExe) {
+        $cmdArgs = [System.Environment]::GetCommandLineArgs()
+        if ($cmdArgs.Length -gt 1) { $cmdArgs[1..($cmdArgs.Length - 1)] } else { @() }
+    } else {
+        if ($null -ne $BoundArgs) { $BoundArgs } else { @() }
+    }
+
+    foreach ($raw in $rawList) {
+        if ([string]::IsNullOrWhiteSpace($raw)) { continue }
+        $clean = $raw.Trim().Trim('"')
+        if (-not [string]::IsNullOrWhiteSpace($clean)) {
+            $paths.Add($clean)
+        }
+    }
+
+    return ,$paths.ToArray()
+}
+
 $script:AppDir          = Get-AppDirectory
 $script:ConfigPath      = Join-Path $script:AppDir 'Convert-OfficeLegacyGUI.config.json'
 $script:AddedPaths      = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
@@ -62,6 +103,8 @@ $script:CancelRequested = $false
 $script:CurrentMode     = 'Easy'
 $script:IsDragOverEasy  = $false
 $script:LastEasyDestDir = ''
+$script:StartupPaths    = @(Get-StartupInputPaths -BoundArgs $InputPaths)
+$script:LastBatchResult = $null
 
 function Get-DefaultConfig {
     return [ordered]@{
@@ -2742,6 +2785,14 @@ function Start-ConversionBatch {
     $errorLogEntries      = New-Object 'System.Collections.Generic.List[object]'
     $batchOverwritePolicy = if ($chkOverwrite.Checked) { 'YesToAll' } else { 'Ask' }
 
+    $script:LastBatchResult = [PSCustomObject]@{
+        OkCount   = 0
+        SkipCount = 0
+        ErrCount  = 0
+        Cancelled = $false
+        Completed = $false
+    }
+
     $pendingTotal = 0
     foreach ($it in $listView.Items) {
         if (-not $it.Tag.Done) { $pendingTotal++ }
@@ -3279,6 +3330,14 @@ function Start-ConversionBatch {
                 $lblEasyStatus.Text      = "Completat: $okCount convertit(s)$easyBiffNote, $skipCount omès/omesos, 0 errors."
             }
         }
+
+        $script:LastBatchResult = [PSCustomObject]@{
+            OkCount   = $okCount
+            SkipCount = $skipCount
+            ErrCount  = $errCount
+            Cancelled = [bool]$script:CancelRequested
+            Completed = $true
+        }
     } finally {
         if ($null -ne $wordApp) {
             try { $wordApp.Quit($false) } catch { }
@@ -3434,6 +3493,31 @@ $form.Add_Shown({
     Update-OutputControlsState
     Resize-EngineComboBox
     Resize-ListColumns
+
+    if ($script:StartupPaths.Count -gt 0) {
+        $startupTimer = New-Object System.Windows.Forms.Timer
+        $startupTimer.Interval = 50
+        $startupTimer.Add_Tick({
+            param($t, $e)
+            $t.Stop()
+            $t.Dispose()
+
+            if ($form.IsDisposed -or (-not $form.Visible)) { return }
+
+            $added = Add-PathsToQueue -Paths $script:StartupPaths
+            if ($added -gt 0) {
+                Start-ConversionBatch -OnlyPending
+                $res = $script:LastBatchResult
+                if ($null -ne $res -and $res.Completed -and $res.ErrCount -eq 0 -and (-not $res.Cancelled)) {
+                    $form.Close()
+                }
+            } else {
+                $lblEasyStatus.ForeColor = [System.Drawing.Color]::DarkRed
+                $lblEasyStatus.Text      = "No s'ha trobat cap fitxer .doc o .xls vàlid als elements arrossegats."
+            }
+        })
+        $startupTimer.Start()
+    }
 })
 
 $listView.Add_KeyDown({
