@@ -7,8 +7,8 @@
     - Desar el fitxer en format UTF-8 amb BOM per preservar els accents a PowerShell 5.1.
     - S'obre sempre en Mode fàcil per defecte: arrossegar fitxers/carpetes els converteix a l'instant
       a la mateixa carpeta. Inclou botó per commutar al Mode avançat.
-    - Desa la configuració únicament al fitxer local Convert-OfficeLegacyGUI.config.json
-      (dins la mateixa carpeta de l'script/executable), sense tocar %APPDATA%.
+    - Desa la configuració i el log opcional d'errors únicament a la carpeta local de
+      l'script/executable, sense tocar %APPDATA%.
 #>
 
 Set-StrictMode -Version Latest
@@ -20,7 +20,7 @@ Add-Type -AssemblyName System.Drawing
 [System.Windows.Forms.Application]::EnableVisualStyles()
 [System.Windows.Forms.Application]::SetCompatibleTextRenderingDefault($false)
 
-# Comprovació de fil STA (necessari per Drag & Drop i COM)
+# Comprovació de fil STA (compatible amb Set-StrictMode -Version Latest a PowerShell 5.1)
 if ([System.Threading.Thread]::CurrentThread.GetApartmentState().ToString() -ne 'STA') {
     [System.Windows.Forms.MessageBox]::Show(
         "Aquest script s'ha d'executar en mode STA (powershell.exe -STA o ps2exe -STA).",
@@ -31,7 +31,7 @@ if ([System.Threading.Thread]::CurrentThread.GetApartmentState().ToString() -ne 
     exit 1
 }
 
-#region Utilitats de rutes, configuració, detecció d'eines i inspecció de fitxers
+#region Utilitats de rutes, configuració, log, detecció d'eines i inspecció de fitxers
 
 function Get-AppDirectory {
     if ($PSScriptRoot -and (Test-Path -LiteralPath $PSScriptRoot)) {
@@ -49,14 +49,14 @@ function Get-AppDirectory {
     return [System.AppDomain]::CurrentDomain.BaseDirectory.TrimEnd('\')
 }
 
-$script:AppDir           = Get-AppDirectory
-$script:ConfigPath       = Join-Path $script:AppDir 'Convert-OfficeLegacyGUI.config.json'
-$script:AddedPaths       = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
-$script:IsConverting     = $false
-$script:CancelRequested  = $false
-$script:CurrentMode      = 'Easy'
-$script:IsDragOverEasy   = $false
-$script:LastEasyDestDir  = ''
+$script:AppDir          = Get-AppDirectory
+$script:ConfigPath      = Join-Path $script:AppDir 'Convert-OfficeLegacyGUI.config.json'
+$script:AddedPaths      = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+$script:IsConverting    = $false
+$script:CancelRequested = $false
+$script:CurrentMode     = 'Easy'
+$script:IsDragOverEasy  = $false
+$script:LastEasyDestDir = ''
 
 function Get-DefaultConfig {
     return [ordered]@{
@@ -65,6 +65,7 @@ function Get-DefaultConfig {
         Overwrite         = $false
         IncludeSubfolders = $true
         UnblockMotW       = $false
+        EnableErrorLog    = $false
         Engine            = 'Auto'
     }
 }
@@ -102,10 +103,130 @@ function Load-Config {
             $cfg.Overwrite         = [bool](Get-JsonPropertyValue   $json 'Overwrite'         $cfg.Overwrite)
             $cfg.IncludeSubfolders = [bool](Get-JsonPropertyValue   $json 'IncludeSubfolders' $cfg.IncludeSubfolders)
             $cfg.UnblockMotW       = [bool](Get-JsonPropertyValue   $json 'UnblockMotW'       $cfg.UnblockMotW)
+            $cfg.EnableErrorLog    = [bool](Get-JsonPropertyValue   $json 'EnableErrorLog'    $cfg.EnableErrorLog)
             $cfg.Engine            = [string](Get-JsonPropertyValue $json 'Engine'            $cfg.Engine)
         } catch { }
     }
     return $cfg
+}
+
+function Format-ExceptionDetail {
+    param([System.Exception]$Ex)
+    if ($null -eq $Ex) { return "Sense detall d'excepció" }
+    $hr = 'N/A'
+    try { $hr = ('0x{0:X8}' -f $Ex.HResult) } catch { }
+    $typeName = $Ex.GetType().FullName
+    $msg      = ($Ex.Message -replace "[\r\n]+", ' ').Trim()
+    $inner    = ''
+    if ($null -ne $Ex.InnerException) {
+        $innerMsg = ($Ex.InnerException.Message -replace "[\r\n]+", ' ').Trim()
+        $inner    = " | Inner: $innerMsg"
+    }
+    return "[$typeName | HRESULT $hr] $msg$inner"
+}
+
+function New-ErrorLogEntry {
+    param(
+        [string]$SourcePath,
+        [string]$DeclaredExt,
+        [object]$RealFormat,
+        [bool]$HasMotW,
+        [bool]$MotWRemoved,
+        [string]$DestPath,
+        [System.Collections.Generic.List[string]]$Attempts,
+        [string]$FinalError
+    )
+
+    $fileSize = 'N/A'
+    try {
+        if (Test-Path -LiteralPath $SourcePath) {
+            $fi = Get-Item -LiteralPath $SourcePath -ErrorAction SilentlyContinue
+            if ($null -ne $fi) { $fileSize = "$($fi.Length) bytes" }
+        }
+    } catch { }
+
+    return [PSCustomObject]@{
+        Timestamp       = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
+        FileName        = [System.IO.Path]::GetFileName($SourcePath)
+        SourcePath      = $SourcePath
+        FileSize        = $fileSize
+        DeclaredExt     = $DeclaredExt
+        RealFormatCode  = [string]$RealFormat.Code
+        RealFormatLabel = [string]$RealFormat.Label
+        TempExt         = [string]$RealFormat.TempExt
+        HasMotW         = $HasMotW
+        MotWRemoved     = $MotWRemoved
+        DestPath        = $DestPath
+        Attempts        = @($Attempts)
+        FinalError      = ($FinalError -replace "[\r\n]+", ' ').Trim()
+    }
+}
+
+function Write-ErrorLogFile {
+    param(
+        [string]$AppDir,
+        [string]$EngineMode,
+        [string]$WordConvPath,
+        [string]$ExcelCnvPath,
+        [string]$SofficePath,
+        [bool]$UnblockMotW,
+        [bool]$Overwrite,
+        [string]$OutputMode,
+        [int]$OkCount,
+        [int]$SkipCount,
+        [int]$ErrCount,
+        [System.Collections.Generic.List[object]]$Entries
+    )
+
+    if ($null -eq $Entries -or $Entries.Count -eq 0) { return $null }
+
+    $timestamp = Get-Date -Format 'yyyyMMdd_HHmmss'
+    $logPath   = Join-Path $AppDir "Convert-OfficeLegacyGUI_errors_$timestamp.log"
+
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.AppendLine('========================================================================')
+    [void]$sb.AppendLine("Convert-OfficeLegacyGUI — Registre d'errors")
+    [void]$sb.AppendLine('========================================================================')
+    [void]$sb.AppendLine("Data/hora:     $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')")
+    [void]$sb.AppendLine("PowerShell:    $($PSVersionTable.PSVersion)")
+    [void]$sb.AppendLine("OS:            $([System.Environment]::OSVersion.VersionString)")
+    [void]$sb.AppendLine("Carpeta app:   $AppDir")
+    [void]$sb.AppendLine("Mode actiu:    $($script:CurrentMode)")
+    [void]$sb.AppendLine("Motor triat:   $EngineMode")
+    [void]$sb.AppendLine("Destí:         $OutputMode")
+    [void]$sb.AppendLine("Sobreescriure: $Overwrite")
+    [void]$sb.AppendLine("Unblock MotW:  $UnblockMotW")
+    [void]$sb.AppendLine("wordconv.exe:  $(if ($WordConvPath) { $WordConvPath } else { 'NO TROBAT' })")
+    [void]$sb.AppendLine("excelcnv.exe:  $(if ($ExcelCnvPath) { $ExcelCnvPath } else { 'NO TROBAT' })")
+    [void]$sb.AppendLine("soffice.exe:   $(if ($SofficePath)  { $SofficePath }  else { 'NO TROBAT' })")
+    [void]$sb.AppendLine("Resum lot:     $OkCount OK, $SkipCount omesos, $ErrCount error(s)")
+    [void]$sb.AppendLine('')
+
+    $idx = 1
+    foreach ($e in $Entries) {
+        [void]$sb.AppendLine('------------------------------------------------------------------------')
+        [void]$sb.AppendLine("[$idx] $($e.Timestamp) | $($e.FileName)")
+        [void]$sb.AppendLine("  Origen:       $($e.SourcePath) (longitud: $($e.SourcePath.Length), mida: $($e.FileSize))")
+        [void]$sb.AppendLine("  Ext / Format: $($e.DeclaredExt) | $($e.RealFormatCode) ($($e.RealFormatLabel)) | TempExt: $($e.TempExt)")
+        [void]$sb.AppendLine("  MotW:         $($e.HasMotW) (desbloquejat a còpia temporal: $($e.MotWRemoved))")
+        [void]$sb.AppendLine("  Destí:        $($e.DestPath) (longitud: $($e.DestPath.Length))")
+        if ($e.Attempts.Count -gt 0) {
+            [void]$sb.AppendLine("  Traça d'intents:")
+            foreach ($att in $e.Attempts) {
+                [void]$sb.AppendLine("    - $att")
+            }
+        }
+        [void]$sb.AppendLine("  Error final:  $($e.FinalError)")
+        [void]$sb.AppendLine('')
+        $idx++
+    }
+
+    try {
+        [System.IO.File]::WriteAllText($logPath, $sb.ToString(), [System.Text.UTF8Encoding]::new($true))
+        return $logPath
+    } catch {
+        return $null
+    }
 }
 
 function Find-OfficeCliTool {
@@ -474,13 +595,14 @@ $easyLayout.RowCount    = 3
 
 # --- Capçalera Mode fàcil ---
 $easyHeader = New-Object System.Windows.Forms.TableLayoutPanel
-$easyHeader.Dock        = [System.Windows.Forms.DockStyle]::Fill
+$easyHeader.Dock        = [System.Windows.Forms.DockStyle]::Top
 $easyHeader.AutoSize    = $true
 $easyHeader.ColumnCount = 2
 $easyHeader.RowCount    = 1
 $easyHeader.Margin      = New-Object System.Windows.Forms.Padding(0, 0, 0, 8)
 [void]$easyHeader.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
 [void]$easyHeader.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::AutoSize)))
+[void]$easyHeader.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
 
 $lblEasyTitle = New-Object System.Windows.Forms.Label
 $lblEasyTitle.Text      = 'Conversió ràpida a la mateixa carpeta'
@@ -755,9 +877,15 @@ $chkUnblockMotW = New-Object System.Windows.Forms.CheckBox
 $chkUnblockMotW.Text     = 'Desbloquejar Mark of the Web (Zone.Identifier) només a la còpia temporal'
 $chkUnblockMotW.AutoSize = $true
 $chkUnblockMotW.Checked  = [bool]$cfg.UnblockMotW
-$chkUnblockMotW.Margin   = New-Object System.Windows.Forms.Padding(0, 3, 0, 0)
+$chkUnblockMotW.Margin   = New-Object System.Windows.Forms.Padding(0, 3, 20, 0)
 
-$checksPanel.Controls.AddRange(@($chkOverwrite, $chkUnblockMotW))
+$chkErrorLog = New-Object System.Windows.Forms.CheckBox
+$chkErrorLog.Text     = 'Generar log local si hi ha errors'
+$chkErrorLog.AutoSize = $true
+$chkErrorLog.Checked  = [bool]$cfg.EnableErrorLog
+$chkErrorLog.Margin   = New-Object System.Windows.Forms.Padding(0, 3, 0, 0)
+
+$checksPanel.Controls.AddRange(@($chkOverwrite, $chkUnblockMotW, $chkErrorLog))
 $optGrid.Controls.Add($checksPanel, 0, 2)
 $optGrid.SetColumnSpan($checksPanel, 3)
 
@@ -1016,10 +1144,10 @@ function Add-PathsToQueue {
                     [void]$listView.Items.Add($lvi)
                     $added++
                 } elseif ($script:CurrentMode -eq 'Easy') {
-                    # Si l'usuari torna a arrossegar un fitxer ja processat en Mode fàcil, el torna a encuar
+                    # Si es torna a arrossegar un fitxer ja processat en Mode fàcil, es torna a encuar
                     $existing = Find-QueueItemByPath -FilePath $filePath
                     if ($null -ne $existing -and $existing.Tag.Done) {
-                        $existing.Tag.Done        = $false
+                        $existing.Tag.Done         = $false
                         $existing.SubItems[4].Text = 'Pendent'
                         $existing.ForeColor        = [System.Drawing.SystemColors]::WindowText
                         $added++
@@ -1069,6 +1197,7 @@ function Set-UiBusy {
     $rbCommonFolder.Enabled = -not $Busy
     $chkOverwrite.Enabled   = -not $Busy
     $chkUnblockMotW.Enabled = -not $Busy
+    $chkErrorLog.Enabled    = -not $Busy
     $cmbEngine.Enabled      = -not $Busy
     $btnConvert.Enabled     = -not $Busy
     $btnStop.Enabled        = $Busy
@@ -1101,6 +1230,7 @@ function Save-CurrentConfig {
         Overwrite         = $chkOverwrite.Checked
         IncludeSubfolders = $chkSubfolders.Checked
         UnblockMotW       = $chkUnblockMotW.Checked
+        EnableErrorLog    = $chkErrorLog.Checked
         Engine            = (Get-SelectedEngineKey)
     }
 }
@@ -1375,16 +1505,19 @@ function Start-ConversionBatch {
         }
     }
 
-    $script:CancelRequested = $false
+    $script:CancelRequested  = $false
+    $lblEasyStatus.ForeColor = [System.Drawing.SystemColors]::ControlText
     Set-UiBusy -Busy $true
 
-    $okCount   = 0
-    $cliCount  = 0
-    $comCount  = 0
-    $loCount   = 0
-    $skipCount = 0
-    $errCount  = 0
-    $processed = 0
+    $okCount         = 0
+    $cliCount        = 0
+    $comCount        = 0
+    $loCount         = 0
+    $skipCount       = 0
+    $errCount        = 0
+    $processed       = 0
+    $lastErrorMsg    = ''
+    $errorLogEntries = New-Object 'System.Collections.Generic.List[object]'
 
     $pendingTotal = 0
     foreach ($it in $listView.Items) {
@@ -1415,9 +1548,6 @@ function Start-ConversionBatch {
         for ($i = 0; $i -lt $listView.Items.Count; $i++) {
             [System.Windows.Forms.Application]::DoEvents()
             if ($script:CancelRequested) {
-                $stopMsg = "Procés aturat ($okCount OK, $skipCount omesos, $errCount errors)."
-                $lblStatus.Text     = $stopMsg
-                $lblEasyStatus.Text = $stopMsg
                 break
             }
 
@@ -1430,7 +1560,7 @@ function Start-ConversionBatch {
             for ($j = $i; $j -lt $listView.Items.Count; $j++) {
                 if (-not $listView.Items[$j].Tag.Done) { $remPending++ }
             }
-            $dynTotal = $processed + $remPending
+            $dynTotal = [Math]::Max(1, $processed + $remPending)
             if ($progressBar.Maximum -ne $dynTotal)     { $progressBar.Maximum     = $dynTotal }
             if ($easyProgressBar.Maximum -ne $dynTotal) { $easyProgressBar.Maximum = $dynTotal }
 
@@ -1444,40 +1574,55 @@ function Start-ConversionBatch {
             $targetFormat = if ($ext -eq '.doc') { 'docx' } else { 'xlsx' }
             $destPath     = Join-Path $destDir ($baseName + '.' + $targetFormat)
 
+            $attemptTrace = [System.Collections.Generic.List[string]]::new()
+            $motwRemoved  = $false
+
             $item.EnsureVisible()
             $stepMsg = "Processant ($($processed + 1)/$dynTotal): $([System.IO.Path]::GetFileName($srcPath))"
             $lblStatus.Text     = $stepMsg
             $lblEasyStatus.Text = $stepMsg
 
             if (-not (Test-Path -LiteralPath $srcPath)) {
-                $item.SubItems[4].Text = 'Error: fitxer no trobat'
+                $lastErrorMsg          = 'Fitxer no trobat'
+                $item.SubItems[4].Text = "Error: $lastErrorMsg"
                 $item.ForeColor        = [System.Drawing.Color]::DarkRed
+                if ($chkErrorLog.Checked) {
+                    $errorLogEntries.Add((New-ErrorLogEntry -SourcePath $srcPath -DeclaredExt $ext -RealFormat $realFormat -HasMotW ([bool]$meta.HasMotW) -MotWRemoved $false -DestPath $destPath -Attempts $attemptTrace -FinalError $lastErrorMsg))
+                }
                 $meta.Done             = $true
                 $errCount++
                 $processed++
-                $progressBar.Value     = $processed
-                $easyProgressBar.Value = $processed
+                $progressBar.Value     = [Math]::Min($processed, $progressBar.Maximum)
+                $easyProgressBar.Value = [Math]::Min($processed, $easyProgressBar.Maximum)
                 continue
             }
 
             if ($realFormat.Code -eq 'Empty') {
-                $item.SubItems[4].Text = 'Error: fitxer buit (0 bytes)'
+                $lastErrorMsg          = 'Fitxer buit (0 bytes)'
+                $item.SubItems[4].Text = "Error: $lastErrorMsg"
                 $item.ForeColor        = [System.Drawing.Color]::DarkRed
+                if ($chkErrorLog.Checked) {
+                    $errorLogEntries.Add((New-ErrorLogEntry -SourcePath $srcPath -DeclaredExt $ext -RealFormat $realFormat -HasMotW ([bool]$meta.HasMotW) -MotWRemoved $false -DestPath $destPath -Attempts $attemptTrace -FinalError $lastErrorMsg))
+                }
                 $meta.Done             = $true
                 $errCount++
                 $processed++
-                $progressBar.Value     = $processed
-                $easyProgressBar.Value = $processed
+                $progressBar.Value     = [Math]::Min($processed, $progressBar.Maximum)
+                $easyProgressBar.Value = [Math]::Min($processed, $easyProgressBar.Maximum)
                 continue
             }
             if ($realFormat.Code -eq 'PDF') {
-                $item.SubItems[4].Text = 'Error: és un PDF reanomenat'
+                $lastErrorMsg          = 'És un PDF reanomenat'
+                $item.SubItems[4].Text = "Error: $lastErrorMsg"
                 $item.ForeColor        = [System.Drawing.Color]::DarkRed
+                if ($chkErrorLog.Checked) {
+                    $errorLogEntries.Add((New-ErrorLogEntry -SourcePath $srcPath -DeclaredExt $ext -RealFormat $realFormat -HasMotW ([bool]$meta.HasMotW) -MotWRemoved $false -DestPath $destPath -Attempts $attemptTrace -FinalError $lastErrorMsg))
+                }
                 $meta.Done             = $true
                 $errCount++
                 $processed++
-                $progressBar.Value     = $processed
-                $easyProgressBar.Value = $processed
+                $progressBar.Value     = [Math]::Min($processed, $progressBar.Maximum)
+                $easyProgressBar.Value = [Math]::Min($processed, $easyProgressBar.Maximum)
                 continue
             }
 
@@ -1487,8 +1632,8 @@ function Start-ConversionBatch {
                 $meta.Done             = $true
                 $skipCount++
                 $processed++
-                $progressBar.Value     = $processed
-                $easyProgressBar.Value = $processed
+                $progressBar.Value     = [Math]::Min($processed, $progressBar.Maximum)
+                $easyProgressBar.Value = [Math]::Min($processed, $easyProgressBar.Maximum)
                 continue
             }
 
@@ -1523,12 +1668,14 @@ function Start-ConversionBatch {
 
                 if ($chkUnblockMotW.Checked) {
                     Remove-MotWFromTempFile -TempPath $tempIn
+                    if ($meta.HasMotW) { $motwRemoved = $true }
                 }
 
                 # --- Nivell 1: Office CLI (prioritari per a OLE2 reals en mode Automàtic, o exclusiu en OfficeCLI) ---
                 $shouldTryCli = ($engineMode -eq 'OfficeCLI') -or ($engineMode -eq 'Auto' -and $isRealOle2 -and $null -ne $cliToolPath)
                 if ($shouldTryCli) {
                     if (-not $cliToolPath) {
+                        $attemptTrace.Add("CLI ($cliToolName): no trobat al sistema")
                         throw "No s'ha trobat $cliToolName.exe al sistema."
                     }
 
@@ -1545,6 +1692,7 @@ function Start-ConversionBatch {
                         $usedEngineLabel = "CLI: $cliToolName"
                         $cliCount++
                     } catch {
+                        $attemptTrace.Add("CLI ($cliToolName): $(Format-ExceptionDetail $_.Exception)")
                         if ($script:CancelRequested -or $engineMode -eq 'OfficeCLI') {
                             throw
                         }
@@ -1552,6 +1700,9 @@ function Start-ConversionBatch {
                         $item.SubItems[4].Text = 'Fallback Office COM...'
                         [System.Windows.Forms.Application]::DoEvents()
                     }
+                } elseif ($engineMode -eq 'Auto') {
+                    $skipReason = if (-not $isRealOle2) { "format '$($realFormat.Code)' no és OLE2" } else { "$cliToolName.exe no trobat" }
+                    $attemptTrace.Add("CLI ($cliToolName): omès ($skipReason)")
                 }
 
                 # --- Nivell 2: Microsoft Office COM ---
@@ -1567,6 +1718,7 @@ function Start-ConversionBatch {
                                 $wordApp.AutomationSecurity = 3
                             } catch {
                                 $wordComFailed = $true
+                                $attemptTrace.Add("Word COM (init): $(Format-ExceptionDetail $_.Exception)")
                                 if ($engineMode -eq 'Office') {
                                     throw 'Microsoft Word no està instal·lat o accessible via COM.'
                                 }
@@ -1591,6 +1743,7 @@ function Start-ConversionBatch {
                                 $converted = $true
                             } catch {
                                 $officeEx = $_.Exception
+                                $attemptTrace.Add("Word COM: $(Format-ExceptionDetail $officeEx)")
                                 if (Test-IsComDisconnected $officeEx) {
                                     Release-ComObjectSafe $wordApp
                                     $wordApp = $null
@@ -1613,6 +1766,7 @@ function Start-ConversionBatch {
                                 $excelApp.AutomationSecurity = 3
                             } catch {
                                 $excelComFailed = $true
+                                $attemptTrace.Add("Excel COM (init): $(Format-ExceptionDetail $_.Exception)")
                                 if ($engineMode -eq 'Office') {
                                     throw 'Microsoft Excel no està instal·lat o accessible via COM.'
                                 }
@@ -1643,6 +1797,7 @@ function Start-ConversionBatch {
                                 $converted = $true
                             } catch {
                                 $officeEx = $_.Exception
+                                $attemptTrace.Add("Excel COM: $(Format-ExceptionDetail $officeEx)")
                                 if (Test-IsComDisconnected $officeEx) {
                                     Release-ComObjectSafe $excelApp
                                     $excelApp = $null
@@ -1675,6 +1830,7 @@ function Start-ConversionBatch {
                             [System.Windows.Forms.Application]::DoEvents()
                         } else {
                             if ($isBlocked -and $engineMode -eq 'Auto' -and -not $sofficePath) {
+                                $attemptTrace.Add('LibreOffice: no trobat al sistema')
                                 throw 'Bloquejat per Office (File Block) i sense LibreOffice.'
                             }
                             throw $officeEx.Message
@@ -1685,25 +1841,31 @@ function Start-ConversionBatch {
                 # --- Nivell 3: LibreOffice Headless (mode directe o fallback final) ---
                 if (-not $converted -and $engineMode -in @('Auto', 'LibreOffice')) {
                     if (-not $sofficePath) {
+                        $attemptTrace.Add('LibreOffice: no trobat al sistema')
                         throw 'Cap motor disponible (Office CLI, Office COM ni LibreOffice).'
                     }
-                    Convert-TempFileWithLibreOffice `
-                        -SofficePath    $sofficePath `
-                        -ProfileDir     $loProfileDir `
-                        -TempInputPath  $tempIn `
-                        -TempOutputPath $tempOut `
-                        -DeclaredExt    $ext `
-                        -RealFormatCode $realFormat.Code `
-                        -TargetFormat   $targetFormat
-                    $converted = $true
-                    $loCount++
+                    try {
+                        Convert-TempFileWithLibreOffice `
+                            -SofficePath    $sofficePath `
+                            -ProfileDir     $loProfileDir `
+                            -TempInputPath  $tempIn `
+                            -TempOutputPath $tempOut `
+                            -DeclaredExt    $ext `
+                            -RealFormatCode $realFormat.Code `
+                            -TargetFormat   $targetFormat
+                        $converted = $true
+                        $loCount++
 
-                    if ($engineMode -eq 'Auto') {
-                        $isFallback = $true
-                        $fbReason   = if ($comFailedReason) { $comFailedReason } elseif ($cliFailedReason) { $cliFailedReason } else { 'Sense Office' }
-                        $usedEngineLabel = "Fallback LO: $fbReason"
-                    } else {
-                        $usedEngineLabel = 'LibreOffice'
+                        if ($engineMode -eq 'Auto') {
+                            $isFallback = $true
+                            $fbReason   = if ($comFailedReason) { $comFailedReason } elseif ($cliFailedReason) { $cliFailedReason } else { 'Sense Office' }
+                            $usedEngineLabel = "Fallback LO: $fbReason"
+                        } else {
+                            $usedEngineLabel = 'LibreOffice'
+                        }
+                    } catch {
+                        $attemptTrace.Add("LibreOffice: $(Format-ExceptionDetail $_.Exception)")
+                        throw
                     }
                 }
 
@@ -1725,25 +1887,67 @@ function Start-ConversionBatch {
                 $okCount++
             } catch {
                 $msg = $_.Exception.Message -replace "[\r\n]+", ' '
-                if ($msg.Length -gt 85) { $msg = $msg.Substring(0, 82) + '...' }
-                $item.SubItems[4].Text = "Error: $msg"
+                if ($msg.Length -gt 85) { $shortMsg = $msg.Substring(0, 82) + '...' } else { $shortMsg = $msg }
+                $lastErrorMsg          = $shortMsg
+                $item.SubItems[4].Text = "Error: $shortMsg"
                 $item.ForeColor        = [System.Drawing.Color]::DarkRed
+                if ($chkErrorLog.Checked) {
+                    $errorLogEntries.Add((New-ErrorLogEntry -SourcePath $srcPath -DeclaredExt $ext -RealFormat $realFormat -HasMotW ([bool]$meta.HasMotW) -MotWRemoved $motwRemoved -DestPath $destPath -Attempts $attemptTrace -FinalError $msg))
+                }
                 $errCount++
             }
 
             $meta.Done = $true
             $processed++
-            $progressBar.Value     = $processed
-            $easyProgressBar.Value = $processed
+            $progressBar.Value     = [Math]::Min($processed, $progressBar.Maximum)
+            $easyProgressBar.Value = [Math]::Min($processed, $easyProgressBar.Maximum)
             [System.Windows.Forms.Application]::DoEvents()
         }
 
-        if (-not $script:CancelRequested) {
-            $lblStatus.Text = "Completat: $okCount OK ($cliCount CLI, $comCount COM, $loCount LO), $skipCount omès/omesos, $errCount error(s)."
-            if ($skipCount -gt 0 -and $okCount -eq 0 -and $errCount -eq 0) {
-                $lblEasyStatus.Text = "Omès: $skipCount fitxer(s) ja existien (activa sobreescriptura al Mode avançat)."
+        $logInfoSuffix = ''
+        if ($chkErrorLog.Checked -and $errorLogEntries.Count -gt 0) {
+            $savedLog = Write-ErrorLogFile `
+                -AppDir       $script:AppDir `
+                -EngineMode   $engineMode `
+                -WordConvPath $wordConvPath `
+                -ExcelCnvPath $excelCnvPath `
+                -SofficePath  $sofficePath `
+                -UnblockMotW  $chkUnblockMotW.Checked `
+                -Overwrite    $chkOverwrite.Checked `
+                -OutputMode   $(if ($useCommon) { "CommonFolder ($commonDir)" } else { 'SameFolder' }) `
+                -OkCount      $okCount `
+                -SkipCount    $skipCount `
+                -ErrCount     $errCount `
+                -Entries      $errorLogEntries
+
+            if ($savedLog) {
+                $logInfoSuffix = " | Log: $([System.IO.Path]::GetFileName($savedLog))"
             } else {
-                $lblEasyStatus.Text = "Completat: $okCount convertit(s), $skipCount omès/omesos, $errCount error(s)."
+                $logInfoSuffix = " | No s'ha pogut crear el log local"
+            }
+        }
+
+        if ($script:CancelRequested) {
+            $stopMsg = "Procés aturat ($okCount OK, $skipCount omesos, $errCount errors).$logInfoSuffix"
+            $lblStatus.Text          = $stopMsg
+            $lblEasyStatus.Text      = $stopMsg
+            $lblEasyStatus.ForeColor = [System.Drawing.Color]::DarkGoldenrod
+        } else {
+            $lblStatus.Text = "Completat: $okCount OK ($cliCount CLI, $comCount COM, $loCount LO), $skipCount omès/omesos, $errCount error(s).$logInfoSuffix"
+
+            if ($errCount -gt 0) {
+                $lblEasyStatus.ForeColor = [System.Drawing.Color]::DarkRed
+                if ($errCount -eq 1 -and $okCount -eq 0 -and $skipCount -eq 0 -and $lastErrorMsg) {
+                    $lblEasyStatus.Text = "Error: $lastErrorMsg (prem Mode avançat per més detalls)$logInfoSuffix"
+                } else {
+                    $lblEasyStatus.Text = "Completat amb errors: $okCount OK, $skipCount omesos, $errCount error(s). Prem Mode avançat.$logInfoSuffix"
+                }
+            } elseif ($skipCount -gt 0 -and $okCount -eq 0) {
+                $lblEasyStatus.ForeColor = [System.Drawing.Color]::DarkGoldenrod
+                $lblEasyStatus.Text      = "Omès: $skipCount fitxer(s) ja existien (activa sobreescriptura al Mode avançat)."
+            } else {
+                $lblEasyStatus.ForeColor = [System.Drawing.Color]::DarkGreen
+                $lblEasyStatus.Text      = "Completat: $okCount convertit(s), $skipCount omès/omesos, 0 errors."
             }
         }
     } finally {
@@ -1785,7 +1989,8 @@ function Invoke-IncomingPaths {
                 Start-ConversionBatch -OnlyPending
             }
         } elseif (-not $script:IsConverting) {
-            $lblEasyStatus.Text = "No s'ha trobat cap fitxer .doc o .xls vàlid."
+            $lblEasyStatus.ForeColor = [System.Drawing.Color]::DarkGoldenrod
+            $lblEasyStatus.Text      = "No s'ha trobat cap fitxer .doc o .xls vàlid."
         }
     }
 }
@@ -1808,7 +2013,6 @@ $dropZonePanel.Add_Paint({
     $g.DrawRectangle($pen, $rect)
     $pen.Dispose()
 
-    # Icona senzilla de document + fletxa cap avall centrada a la part superior
     $cx = [int]($sender.ClientSize.Width / 2)
     $topY = 16
     $iconPen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(45, 105, 175), 2.2)
@@ -1855,7 +2059,6 @@ $sharedDragDropHandler = {
     }
 }
 
-# Permet arrossegar a qualsevol punt del formulari o dels panells
 foreach ($ctrl in @($form, $easyLayout, $dropZonePanel, $dropInnerLayout, $lblDropTitle, $lblDropSub, $rootLayout, $listView)) {
     $ctrl.Add_DragEnter($easyDragEnterHandler)
     $ctrl.Add_DragDrop($sharedDragDropHandler)
@@ -1863,7 +2066,6 @@ foreach ($ctrl in @($form, $easyLayout, $dropZonePanel, $dropInnerLayout, $lblDr
 $dropZonePanel.Add_DragLeave($easyDragLeaveHandler)
 $form.Add_DragLeave($easyDragLeaveHandler)
 
-# Clic a la Drop Zone en Mode fàcil obre el selector de fitxers i els converteix
 $easySelectClickHandler = {
     if ($script:IsConverting) { return }
     $ofd = New-Object System.Windows.Forms.OpenFileDialog
@@ -1880,7 +2082,6 @@ $dropInnerLayout.Add_Click($easySelectClickHandler)
 $lblDropTitle.Add_Click($easySelectClickHandler)
 $lblDropSub.Add_Click($easySelectClickHandler)
 
-# Botons de canvi de mode
 $btnToAdvanced.Add_Click({ Set-UiMode -Mode 'Advanced' })
 $btnToEasy.Add_Click({ Set-UiMode -Mode 'Easy' })
 
@@ -1891,11 +2092,12 @@ $btnEasyOpenFolder.Add_Click({
 })
 
 $btnEasyStop.Add_Click({
-    $script:CancelRequested = $true
-    $btnEasyStop.Enabled    = $false
-    $btnStop.Enabled        = $false
-    $lblEasyStatus.Text     = 'Aturant després del fitxer actual...'
-    $lblStatus.Text         = 'Aturant després del fitxer actual...'
+    $script:CancelRequested  = $true
+    $btnEasyStop.Enabled     = $false
+    $btnStop.Enabled         = $false
+    $lblEasyStatus.ForeColor = [System.Drawing.SystemColors]::ControlText
+    $lblEasyStatus.Text      = 'Aturant després del fitxer actual...'
+    $lblStatus.Text          = 'Aturant després del fitxer actual...'
 })
 
 $listView.Add_Resize({ Resize-ListColumns })
@@ -1984,11 +2186,12 @@ $btnOpenDest.Add_Click({
 
 $btnConvert.Add_Click({ Start-ConversionBatch })
 $btnStop.Add_Click({
-    $script:CancelRequested = $true
-    $btnStop.Enabled        = $false
-    $btnEasyStop.Enabled    = $false
-    $lblStatus.Text         = 'Aturant després del fitxer actual...'
-    $lblEasyStatus.Text     = 'Aturant després del fitxer actual...'
+    $script:CancelRequested  = $true
+    $btnStop.Enabled         = $false
+    $btnEasyStop.Enabled     = $false
+    $lblStatus.Text          = 'Aturant després del fitxer actual...'
+    $lblEasyStatus.ForeColor = [System.Drawing.SystemColors]::ControlText
+    $lblEasyStatus.Text      = 'Aturant després del fitxer actual...'
 })
 
 $form.Add_FormClosing({
