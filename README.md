@@ -5,7 +5,7 @@
 ![UI](https://img.shields.io/badge/GUI-WinForms-2B579A)
 ![License](https://img.shields.io/badge/License-MIT-green)
 
-Eina gràfica portable en PowerShell (WinForms) per convertir fitxers antics de Microsoft Office (**`.doc`** i **`.xls`**) als formats moderns (**`.docx`** i **`.xlsx`**) amb suport per a *Drag & Drop*, inspecció real de format (*magic bytes*), rescat binari en PowerShell pur per a fitxers **Excel 5.0/95 (BIFF5)** bloquejats per polítiques d'Office i compatibilitat amb entorns corporatius restringits.
+Eina gràfica portable en PowerShell (WinForms) per convertir fitxers antics de Microsoft Office (**`.doc`** i **`.xls`**) als formats moderns (**`.docx`** i **`.xlsx`**) amb suport per a *Drag & Drop*, arrossegament directe sobre l'executable amb autotancament, inspecció real de format (*magic bytes*), rescat binari en PowerShell pur per a fitxers **Excel 5.0/95 (BIFF5)** bloquejats per polítiques d'Office i compatibilitat amb entorns corporatius restringits.
 
 ---
 
@@ -21,6 +21,12 @@ Eina gràfica portable en PowerShell (WinForms) per convertir fitxers antics de 
   * Selecció de fitxers o carpetes (amb opció d'incloure subcarpetes i drecera `Supr` / `Ctrl+A`).
   * Destí a la mateixa carpeta de cada original o en una **carpeta en comú**.
   * Selector manual de motor, control de sobreescriptura, desbloqueig segur de `Zone.Identifier` i registre opcional d'errors.
+
+### Execució per paràmetres i arrossegament sobre l'executable
+* Admet fitxers `.doc`/`.xls` o carpetes passats per línia d'ordres o arrossegats directament sobre la icona de `Convert-OfficeLegacyGUI.exe`.
+* Inicia automàticament la conversió en Mode fàcil i **tanca la finestra en acabar** si tots els elements s'han processat sense errors ni cancel·lacions.
+* Si es produeix qualsevol error, es prem **Aturar** o no es troba cap fitxer vàlid, la finestra **roman oberta** per revisar-ne el motiu.
+* En versió compilada (`.exe`), llegeix els arguments crus del sistema operatiu per preservar rutes amb comes, parèntesis o apòstrofs.
 
 ### Confirmació de sobreescriptura
 * Si el fitxer `.docx` o `.xlsx` de destí ja existeix, mostra un diàleg amb el nom, carpeta, data de modificació i mida del fitxer existent per demanar confirmació (**Sí** / **No**).
@@ -66,4 +72,52 @@ En mode **Automàtic**, l'aplicació tria la ruta més fiable segons la signatur
 ### Execució directa com a script (`.ps1`)
 
 ```powershell
+# Obre la interfície gràfica en Mode fàcil
 powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -File .\Convert-OfficeLegacyGUI.ps1
+
+# Converteix fitxers o carpetes directament i es tanca en acabar sense errors
+powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -File .\Convert-OfficeLegacyGUI.ps1 "C:\ruta\informe.xls" "C:\ruta\carpeta"
+
+```
+
+> **Important:** conserva sempre `Convert-OfficeLegacyGUI.ps1` desat en codificació **UTF-8 amb BOM** perquè Windows PowerShell 5.1 interpreti correctament els accents i caràcters catalans.
+
+### Compilació a executable autònom (`.exe`) amb `ps2exe`
+
+```powershell
+Invoke-PS2EXE -InputFile .\Convert-OfficeLegacyGUI.ps1 `
+              -OutputFile .\dist\Convert-OfficeLegacyGUI.exe `
+              -noConsole -STA
+
+```
+
+### Integració opcional amb el menú contextual *Envia a* (`shell:sendto`)
+
+1. Prem `Win + R`, escriu `shell:sendto` i prem `Intro`.
+2. Crea una drecera a `Convert-OfficeLegacyGUI.exe` dins d'aquesta carpeta.
+3. A partir d'aleshores podràs fer clic dret sobre qualsevol fitxer `.doc`/`.xls` o carpeta → **Envia a** → **Convert-OfficeLegacyGUI** per convertir-lo automàticament sense deixar la finestra oberta si no hi ha errors.
+
+---
+
+## Fitxers generats a la carpeta local
+
+| Fitxer | Quan es crea | Descripció |
+| --- | --- | --- |
+| `Convert-OfficeLegacyGUI.config.json` | En convertir o tancar des del Mode avançat | Desa preferències (destí, sobreescriptura, subcarpetes, desbloqueig MotW, log d'errors i motor). |
+| `Convert-OfficeLegacyGUI_errors_YYYYMMDD_HHMMSS.log` | Només si l'opció de log està marcada i hi ha errors | Informe detallat per diagnosticar fitxers bloquejats, malmesos o no convertits. |
+
+---
+
+## Limitacions conegudes
+
+* Els fitxers protegits amb **contrasenya** o xifratge IRM no es poden convertir automàticament i queden marcats amb error.
+* En el **rescat binari BIFF5 (Excel 5.0/95)** es recuperen les dades, estils, formats locals i els **valors calculats** de les fórmules, però no les expressions de fórmula vives ni gràfics/macros incrustats.
+* Si s'executa en una carpeta protegida de només lectura, l'eina funciona normalment en memòria però no podrà escriure el JSON de configuració ni el log local d'errors.
+
+---
+
+## Llicència
+
+Distribuït sota llicència **MIT**. Consulta el fitxer [`LICENSE`](https://www.google.com/search?q=LICENSE) per a més informació.
+
+```
