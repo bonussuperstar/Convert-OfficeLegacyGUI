@@ -7,6 +7,8 @@
     - Desar el fitxer en format UTF-8 amb BOM per preservar els accents a PowerShell 5.1.
     - S'obre sempre en Mode fàcil per defecte: arrossegar fitxers/carpetes els converteix a l'instant
       a la mateixa carpeta. Inclou botó per commutar al Mode avançat.
+    - Si el fitxer final ja existeix, demana confirmació a l'usuari (amb opcions de lot si n'hi ha més d'un),
+      llevat que estigui marcada la sobreescriptura automàtica al Mode avançat.
     - Inclou rescat binari en PowerShell pur per a fitxers Excel 5.0/95 (BIFF5 / stream Book)
       bloquejats per File Block / GPO, preservant valors, dates locals, formats, fonts, colors,
       vores i amplades de columna.
@@ -1513,10 +1515,10 @@ function Convert-TempBiff5WithPureParser {
         throw "No s'ha trobat cap full de càlcul dins el stream Book."
     }
 
-    $wb             = $null
-    $prevUpdating   = $true
-    $prevCalc       = $null
-    $hasPrevCalc    = $false
+    $wb           = $null
+    $prevUpdating = $true
+    $prevCalc     = $null
+    $hasPrevCalc  = $false
 
     try {
         try { $prevUpdating = $ExcelApp.ScreenUpdating; $ExcelApp.ScreenUpdating = $false } catch { }
@@ -1684,10 +1686,10 @@ $easyHeader.Margin      = New-Object System.Windows.Forms.Padding(0, 0, 0, 8)
 [void]$easyHeader.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
 
 $lblEasyTitle = New-Object System.Windows.Forms.Label
-$lblEasyTitle.Text      = 'Conversió ràpida a la mateixa carpeta'
-$lblEasyTitle.Font      = New-Object System.Drawing.Font('Segoe UI', 10.5, [System.Drawing.FontStyle]::Bold)
-$lblEasyTitle.AutoSize  = $true
-$lblEasyTitle.Anchor    = [System.Windows.Forms.AnchorStyles]::Left
+$lblEasyTitle.Text     = 'Conversió ràpida a la mateixa carpeta'
+$lblEasyTitle.Font     = New-Object System.Drawing.Font('Segoe UI', 10.5, [System.Drawing.FontStyle]::Bold)
+$lblEasyTitle.AutoSize = $true
+$lblEasyTitle.Anchor   = [System.Windows.Forms.AnchorStyles]::Left
 
 $btnToAdvanced = New-Object System.Windows.Forms.Button
 $btnToAdvanced.Text     = 'Mode avançat'
@@ -1942,7 +1944,7 @@ $checksPanel.WrapContents = $true
 $checksPanel.Margin       = New-Object System.Windows.Forms.Padding(0, 6, 0, 0)
 
 $chkOverwrite = New-Object System.Windows.Forms.CheckBox
-$chkOverwrite.Text     = 'Sobreescriure fitxers .docx / .xlsx existents'
+$chkOverwrite.Text     = 'Sobreescriure automàticament si ja existeixen (sense preguntar)'
 $chkOverwrite.AutoSize = $true
 $chkOverwrite.Checked  = [bool]$cfg.Overwrite
 $chkOverwrite.Margin   = New-Object System.Windows.Forms.Padding(0, 3, 20, 0)
@@ -2054,7 +2056,7 @@ $form.Controls.Add($rootLayout)
 
 #endregion
 
-#region Funcions d'interfície, canvi de mode i gestió de llista
+#region Funcions d'interfície, diàleg de sobreescriptura, canvi de mode i gestió de llista
 
 function Keep-FormWithinScreen {
     $wa = [System.Windows.Forms.Screen]::FromControl($form).WorkingArea
@@ -2294,6 +2296,153 @@ function Get-SelectedEngineKey {
         2 { return 'Office' }
         3 { return 'LibreOffice' }
         default { return 'Auto' }
+    }
+}
+
+function Show-OverwritePrompt {
+    param(
+        [System.Windows.Forms.IWin32Window]$Owner,
+        [string]$DestPath,
+        [bool]$ShowBatchButtons = $false
+    )
+
+    $fileName = [System.IO.Path]::GetFileName($DestPath)
+    $dirName  = [System.IO.Path]::GetDirectoryName($DestPath)
+
+    $details = ''
+    try {
+        $fi = Get-Item -LiteralPath $DestPath -ErrorAction SilentlyContinue
+        if ($null -ne $fi) {
+            $sizeText = if ($fi.Length -ge 1MB) {
+                "{0:N2} MB" -f ($fi.Length / 1MB)
+            } elseif ($fi.Length -ge 1KB) {
+                "{0:N1} KB" -f ($fi.Length / 1KB)
+            } else {
+                "$($fi.Length) bytes"
+            }
+            $details = "Modificat: $($fi.LastWriteTime.ToString('dd/MM/yyyy HH:mm'))  |  Mida: $sizeText"
+        }
+    } catch { }
+
+    $dlg = New-Object System.Windows.Forms.Form
+    $dlg.Text            = 'El fitxer ja existeix'
+    $dlg.StartPosition   = [System.Windows.Forms.FormStartPosition]::CenterParent
+    $dlg.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::FixedDialog
+    $dlg.MaximizeBox     = $false
+    $dlg.MinimizeBox     = $false
+    $dlg.ShowInTaskbar   = $false
+    $dlg.Font            = New-Object System.Drawing.Font('Segoe UI', 9.5)
+    $dlg.Padding         = New-Object System.Windows.Forms.Padding(12)
+    $dlg.ClientSize      = New-Object System.Drawing.Size($(if ($ShowBatchButtons) { 520 } else { 440 }), 175)
+    $dlg.Tag             = 'No'
+
+    $layout = New-Object System.Windows.Forms.TableLayoutPanel
+    $layout.Dock        = [System.Windows.Forms.DockStyle]::Fill
+    $layout.ColumnCount = 1
+    $layout.RowCount    = 3
+    [void]$layout.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+    [void]$layout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
+    [void]$layout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+    [void]$layout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
+
+    $lblMsg = New-Object System.Windows.Forms.Label
+    $lblMsg.Text     = "El fitxer de destí ja existeix. Vols sobreescriure'l?"
+    $lblMsg.Font     = New-Object System.Drawing.Font('Segoe UI', 10.0, [System.Drawing.FontStyle]::Bold)
+    $lblMsg.AutoSize = $true
+    $lblMsg.Margin   = New-Object System.Windows.Forms.Padding(0, 0, 0, 8)
+
+    $infoText = "Fitxer: $fileName`r`nCarpeta: $dirName"
+    if ($details) { $infoText += "`r`n$details" }
+
+    $lblInfo = New-Object System.Windows.Forms.Label
+    $lblInfo.Text         = $infoText
+    $lblInfo.Dock         = [System.Windows.Forms.DockStyle]::Fill
+    $lblInfo.AutoEllipsis = $true
+    $lblInfo.ForeColor    = [System.Drawing.Color]::FromArgb(55, 55, 55)
+
+    $btnPanel = New-Object System.Windows.Forms.FlowLayoutPanel
+    $btnPanel.Dock          = [System.Windows.Forms.DockStyle]::Fill
+    $btnPanel.AutoSize      = $true
+    $btnPanel.FlowDirection = [System.Windows.Forms.FlowDirection]::RightToLeft
+    $btnPanel.WrapContents  = $false
+    $btnPanel.Margin        = New-Object System.Windows.Forms.Padding(0, 10, 0, 0)
+
+    $btnYes = New-Object System.Windows.Forms.Button
+    $btnYes.Text     = 'Sí'
+    $btnYes.AutoSize = $true
+    $btnYes.Padding  = New-Object System.Windows.Forms.Padding(12, 3, 12, 3)
+    $btnYes.Add_Click({
+        param($sender, $e)
+        $f = $sender.FindForm()
+        $f.Tag = 'Yes'
+        $f.Close()
+    })
+
+    $btnNo = New-Object System.Windows.Forms.Button
+    $btnNo.Text     = 'No'
+    $btnNo.AutoSize = $true
+    $btnNo.Padding  = New-Object System.Windows.Forms.Padding(12, 3, 12, 3)
+    $btnNo.Add_Click({
+        param($sender, $e)
+        $f = $sender.FindForm()
+        $f.Tag = 'No'
+        $f.Close()
+    })
+
+    if ($ShowBatchButtons) {
+        $btnCancel = New-Object System.Windows.Forms.Button
+        $btnCancel.Text     = 'Aturar'
+        $btnCancel.AutoSize = $true
+        $btnCancel.Padding  = New-Object System.Windows.Forms.Padding(8, 3, 8, 3)
+        $btnCancel.Add_Click({
+            param($sender, $e)
+            $f = $sender.FindForm()
+            $f.Tag = 'Cancel'
+            $f.Close()
+        })
+
+        $btnNoAll = New-Object System.Windows.Forms.Button
+        $btnNoAll.Text     = 'No a tot'
+        $btnNoAll.AutoSize = $true
+        $btnNoAll.Padding  = New-Object System.Windows.Forms.Padding(8, 3, 8, 3)
+        $btnNoAll.Add_Click({
+            param($sender, $e)
+            $f = $sender.FindForm()
+            $f.Tag = 'NoToAll'
+            $f.Close()
+        })
+
+        $btnYesAll = New-Object System.Windows.Forms.Button
+        $btnYesAll.Text     = 'Sí a tot'
+        $btnYesAll.AutoSize = $true
+        $btnYesAll.Padding  = New-Object System.Windows.Forms.Padding(8, 3, 8, 3)
+        $btnYesAll.Add_Click({
+            param($sender, $e)
+            $f = $sender.FindForm()
+            $f.Tag = 'YesToAll'
+            $f.Close()
+        })
+
+        # Ordre RightToLeft: visualment apareix [Sí] [Sí a tot] [No] [No a tot] [Aturar]
+        $btnPanel.Controls.AddRange(@($btnCancel, $btnNoAll, $btnNo, $btnYesAll, $btnYes))
+    } else {
+        # Ordre RightToLeft: visualment apareix [Sí] [No]
+        $btnPanel.Controls.AddRange(@($btnNo, $btnYes))
+    }
+
+    $dlg.AcceptButton = $btnYes
+    $dlg.CancelButton = $btnNo
+
+    $layout.Controls.Add($lblMsg, 0, 0)
+    $layout.Controls.Add($lblInfo, 0, 1)
+    $layout.Controls.Add($btnPanel, 0, 2)
+    $dlg.Controls.Add($layout)
+
+    try {
+        [void]$dlg.ShowDialog($Owner)
+        return [string]$dlg.Tag
+    } finally {
+        $dlg.Dispose()
     }
 }
 
@@ -2581,16 +2730,17 @@ function Start-ConversionBatch {
     $lblEasyStatus.ForeColor = [System.Drawing.SystemColors]::ControlText
     Set-UiBusy -Busy $true
 
-    $okCount         = 0
-    $cliCount        = 0
-    $comCount        = 0
-    $loCount         = 0
-    $biffCount       = 0
-    $skipCount       = 0
-    $errCount        = 0
-    $processed       = 0
-    $lastErrorMsg    = ''
-    $errorLogEntries = New-Object 'System.Collections.Generic.List[object]'
+    $okCount              = 0
+    $cliCount             = 0
+    $comCount             = 0
+    $loCount              = 0
+    $biffCount            = 0
+    $skipCount            = 0
+    $errCount             = 0
+    $processed            = 0
+    $lastErrorMsg         = ''
+    $errorLogEntries      = New-Object 'System.Collections.Generic.List[object]'
+    $batchOverwritePolicy = if ($chkOverwrite.Checked) { 'YesToAll' } else { 'Ask' }
 
     $pendingTotal = 0
     foreach ($it in $listView.Items) {
@@ -2699,15 +2849,35 @@ function Start-ConversionBatch {
                 continue
             }
 
-            if ((Test-Path -LiteralPath $destPath) -and (-not $chkOverwrite.Checked)) {
-                $item.SubItems[4].Text = 'Omès (ja existeix)'
-                $item.ForeColor        = [System.Drawing.Color]::DarkGoldenrod
-                $meta.Done             = $true
-                $skipCount++
-                $processed++
-                $progressBar.Value     = [Math]::Min($processed, $progressBar.Maximum)
-                $easyProgressBar.Value = [Math]::Min($processed, $easyProgressBar.Maximum)
-                continue
+            if (Test-Path -LiteralPath $destPath) {
+                $skipThisFile = $false
+                if ($batchOverwritePolicy -eq 'NoToAll') {
+                    $skipThisFile = $true
+                } elseif ($batchOverwritePolicy -eq 'Ask') {
+                    $choice = Show-OverwritePrompt -Owner $form -DestPath $destPath -ShowBatchButtons ($remPending -gt 1)
+                    switch ($choice) {
+                        'Yes'      { }
+                        'YesToAll' { $batchOverwritePolicy = 'YesToAll' }
+                        'No'       { $skipThisFile = $true }
+                        'NoToAll'  { $batchOverwritePolicy = 'NoToAll'; $skipThisFile = $true }
+                        'Cancel'   { $script:CancelRequested = $true }
+                    }
+                }
+
+                if ($script:CancelRequested) {
+                    break
+                }
+
+                if ($skipThisFile) {
+                    $item.SubItems[4].Text = 'Omès (ja existeix)'
+                    $item.ForeColor        = [System.Drawing.Color]::DarkGoldenrod
+                    $meta.Done             = $true
+                    $skipCount++
+                    $processed++
+                    $progressBar.Value     = [Math]::Min($processed, $progressBar.Maximum)
+                    $easyProgressBar.Value = [Math]::Min($processed, $easyProgressBar.Maximum)
+                    continue
+                }
             }
 
             $item.SubItems[4].Text = 'Convertint...'
@@ -3102,7 +3272,7 @@ function Start-ConversionBatch {
                 }
             } elseif ($skipCount -gt 0 -and $okCount -eq 0) {
                 $lblEasyStatus.ForeColor = [System.Drawing.Color]::DarkGoldenrod
-                $lblEasyStatus.Text      = "Omès: $skipCount fitxer(s) ja existien (activa sobreescriptura al Mode avançat)."
+                $lblEasyStatus.Text      = "Omès: $skipCount fitxer(s) existents no s'han sobreescrit."
             } else {
                 $easyBiffNote = if ($biffCount -gt 0) { " ($biffCount rescat BIFF5)" } else { '' }
                 $lblEasyStatus.ForeColor = [System.Drawing.Color]::DarkGreen
