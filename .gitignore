@@ -21,3 +21,4 @@ Convert-OfficeLegacyGUI.config.json
 dist/
 *.exe
 *.zip
+dist/*
