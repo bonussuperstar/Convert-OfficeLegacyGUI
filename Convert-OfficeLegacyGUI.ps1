@@ -7,6 +7,9 @@
     - Desar el fitxer en format UTF-8 amb BOM per preservar els accents a PowerShell 5.1.
     - S'obre sempre en Mode fàcil per defecte: arrossegar fitxers/carpetes els converteix a l'instant
       a la mateixa carpeta. Inclou botó per commutar al Mode avançat.
+    - Inclou rescat binari en PowerShell pur per a fitxers Excel 5.0/95 (BIFF5 / stream Book)
+      bloquejats per File Block / GPO, preservant valors, dates locals, formats, fonts, colors,
+      vores i amplades de columna.
     - Desa la configuració i el log opcional d'errors únicament a la carpeta local de
       l'script/executable, sense tocar %APPDATA%.
 #>
@@ -346,9 +349,9 @@ function Get-DetectedToolsSummary {
     if (Find-OfficeCliTool -ToolName 'excelcnv.exe') { $found.Add('excelcnv') }
     if (Find-LibreOfficePath)                        { $found.Add('LibreOffice') }
     if ($found.Count -eq 0) {
-        return 'Detectats CLI/LO: cap (només Office COM)'
+        return 'Detectats CLI/LO: cap (Office COM + Rescat BIFF5)'
     }
-    return ('Detectats CLI/LO: ' + ($found -join ', '))
+    return ('Detectats CLI/LO: ' + ($found -join ', ') + ' (+ Rescat BIFF5)')
 }
 
 function Release-ComObjectSafe {
@@ -402,6 +405,39 @@ function Test-IsValidOoxmlFile {
     }
 }
 
+function Test-Ole2FileIsBiff5Book {
+    param([string]$Path)
+    $fs = $null
+    try {
+        $fs = New-Object System.IO.FileStream(
+            $Path,
+            [System.IO.FileMode]::Open,
+            [System.IO.FileAccess]::Read,
+            [System.IO.FileShare]::ReadWrite
+        )
+        $headLen = [int][Math]::Min(524288L, $fs.Length)
+        $head    = New-Object byte[] $headLen
+        [void]$fs.Read($head, 0, $headLen)
+
+        $tail = [byte[]]@()
+        if ($fs.Length -gt 524288L) {
+            $tailLen = [int][Math]::Min(262144L, $fs.Length - 524288L)
+            [void]$fs.Seek(-$tailLen, [System.IO.SeekOrigin]::End)
+            $tail = New-Object byte[] $tailLen
+            [void]$fs.Read($tail, 0, $tailLen)
+        }
+
+        $txt = [System.Text.Encoding]::Unicode.GetString($head) + [System.Text.Encoding]::Unicode.GetString($tail)
+        $hasWorkbook = ($txt -match '(?i)(?<![A-Za-z])Workbook(?=\x00)')
+        $hasBook     = ($txt -match '(?i)(?<![A-Za-z])Book(?=\x00)')
+        return ($hasBook -and (-not $hasWorkbook))
+    } catch {
+        return $false
+    } finally {
+        if ($null -ne $fs) { $fs.Dispose() }
+    }
+}
+
 function Get-FileRealFormat {
     param(
         [string]$Path,
@@ -438,6 +474,9 @@ function Get-FileRealFormat {
     if ($read -ge 8 -and
         $buf[0] -eq 0xD0 -and $buf[1] -eq 0xCF -and $buf[2] -eq 0x11 -and $buf[3] -eq 0xE0 -and
         $buf[4] -eq 0xA1 -and $buf[5] -eq 0xB1 -and $buf[6] -eq 0x1A -and $buf[7] -eq 0xE1) {
+        if ($defaultTempExt -eq '.xls' -and (Test-Ole2FileIsBiff5Book -Path $Path)) {
+            return [PSCustomObject]@{ Code = 'BIFF5'; Label = 'Antic: Excel 5/95 (BIFF5)'; IsFake = $false; TempExt = '.xls' }
+        }
         return [PSCustomObject]@{ Code = 'OLE2'; Label = 'OLE2'; IsFake = $false; TempExt = $defaultTempExt }
     }
 
@@ -567,6 +606,1047 @@ function Test-IsComDisconnected {
 
 #endregion
 
+#region Rescat binari OLE2 + BIFF5 (Excel 5.0/95 en PowerShell pur)
+
+function Read-Ole2FatChain {
+    param(
+        [byte[]]$SourceBytes,
+        [System.Collections.Generic.List[uint32]]$FatTable,
+        [uint32]$StartSector,
+        [int]$SectorSize,
+        [bool]$IsMiniStream
+    )
+
+    $ms      = New-Object System.IO.MemoryStream
+    $visited = New-Object 'System.Collections.Generic.HashSet[uint32]'
+    $cur     = $StartSector
+    $maxReg  = 4294967291L # 0xFFFFFFFB
+
+    try {
+        while (([int64]$cur -lt $maxReg) -and $visited.Add($cur)) {
+            $offset = if ($IsMiniStream) {
+                ([int64]$cur) * $SectorSize
+            } else {
+                ([int64]$cur + 1L) * $SectorSize
+            }
+            if ($offset -lt 0 -or $offset -ge $SourceBytes.Length) { break }
+
+            $toCopy = [int][Math]::Min([int64]$SectorSize, $SourceBytes.Length - $offset)
+            if ($toCopy -gt 0) {
+                $ms.Write($SourceBytes, [int]$offset, $toCopy)
+            }
+
+            if ([int64]$cur -ge $FatTable.Count) { break }
+            $cur = $FatTable[[int]$cur]
+        }
+        return ,$ms.ToArray()
+    } finally {
+        $ms.Dispose()
+    }
+}
+
+function Get-Ole2StreamBytes {
+    param(
+        [byte[]]$FileBytes,
+        [string]$StreamName,
+        [switch]$Optional
+    )
+
+    if ($FileBytes.Length -lt 512) {
+        if ($Optional) { return $null }
+        throw 'Fitxer massa curt per ser OLE2.'
+    }
+    $sig = @(0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1)
+    for ($i = 0; $i -lt 8; $i++) {
+        if ($FileBytes[$i] -ne $sig[$i]) {
+            if ($Optional) { return $null }
+            throw 'Capçalera OLE2 no vàlida.'
+        }
+    }
+
+    $maxReg             = 4294967291L
+    $sectorShift        = [System.BitConverter]::ToUInt16($FileBytes, 30)
+    $miniSectorShift    = [System.BitConverter]::ToUInt16($FileBytes, 32)
+    $sectorSize         = [int][Math]::Pow(2, $sectorShift)
+    $miniSectorSize     = [int][Math]::Pow(2, $miniSectorShift)
+    $numFatSectors      = [System.BitConverter]::ToUInt32($FileBytes, 44)
+    $firstDirSector     = [System.BitConverter]::ToUInt32($FileBytes, 48)
+    $miniStreamCutoff   = [System.BitConverter]::ToUInt32($FileBytes, 56)
+    $firstMiniFatSector = [System.BitConverter]::ToUInt32($FileBytes, 60)
+    $numMiniFatSectors  = [System.BitConverter]::ToUInt32($FileBytes, 64)
+    $firstDifatSector   = [System.BitConverter]::ToUInt32($FileBytes, 68)
+    $numDifatSectors    = [System.BitConverter]::ToUInt32($FileBytes, 72)
+
+    $difat = New-Object 'System.Collections.Generic.List[uint32]'
+    for ($i = 0; $i -lt 109; $i++) {
+        $s = [System.BitConverter]::ToUInt32($FileBytes, 76 + ($i * 4))
+        if ([int64]$s -lt $maxReg) { $difat.Add($s) }
+    }
+    $difatCur   = $firstDifatSector
+    $difatSeen  = New-Object 'System.Collections.Generic.HashSet[uint32]'
+    $difatCount = 0
+    while (([int64]$difatCur -lt $maxReg) -and ($difatCount -lt $numDifatSectors) -and $difatSeen.Add($difatCur)) {
+        $dOff = ([int64]$difatCur + 1L) * $sectorSize
+        if ($dOff + $sectorSize -gt $FileBytes.Length) { break }
+        $entriesPerSec = [int]($sectorSize / 4) - 1
+        for ($i = 0; $i -lt $entriesPerSec; $i++) {
+            $s = [System.BitConverter]::ToUInt32($FileBytes, [int]$dOff + ($i * 4))
+            if ([int64]$s -lt $maxReg) { $difat.Add($s) }
+        }
+        $difatCur = [System.BitConverter]::ToUInt32($FileBytes, [int]$dOff + ($entriesPerSec * 4))
+        $difatCount++
+    }
+
+    $fat = New-Object 'System.Collections.Generic.List[uint32]'
+    $fatLimit = [Math]::Min($difat.Count, [int]$numFatSectors)
+    for ($i = 0; $i -lt $fatLimit; $i++) {
+        $fOff = ([int64]$difat[$i] + 1L) * $sectorSize
+        if ($fOff + $sectorSize -gt $FileBytes.Length) { continue }
+        $entries = [int]($sectorSize / 4)
+        for ($j = 0; $j -lt $entries; $j++) {
+            $fat.Add([System.BitConverter]::ToUInt32($FileBytes, [int]$fOff + ($j * 4)))
+        }
+    }
+
+    $dirBytes = Read-Ole2FatChain -SourceBytes $FileBytes -FatTable $fat -StartSector $firstDirSector -SectorSize $sectorSize -IsMiniStream $false
+
+    $rootStart   = [uint32]0
+    $rootSize    = [uint32]0
+    $targetEntry = $null
+
+    for ($off = 0; $off + 128 -le $dirBytes.Length; $off += 128) {
+        $objType = $dirBytes[$off + 66]
+        if ($objType -eq 0) { continue }
+
+        $nameByteLen = [System.BitConverter]::ToUInt16($dirBytes, $off + 64)
+        $charBytes   = [Math]::Max(0, [Math]::Min(64, [int]$nameByteLen - 2))
+        $entryName   = if ($charBytes -gt 0) {
+            [System.Text.Encoding]::Unicode.GetString($dirBytes, $off, $charBytes)
+        } else { '' }
+
+        $startSec = [System.BitConverter]::ToUInt32($dirBytes, $off + 116)
+        $sizeLow  = [System.BitConverter]::ToUInt32($dirBytes, $off + 120)
+
+        if ($objType -eq 5 -and $off -eq 0) {
+            $rootStart = $startSec
+            $rootSize  = $sizeLow
+        } elseif ($objType -eq 2 -and [string]::Equals($entryName, $StreamName, [System.StringComparison]::OrdinalIgnoreCase)) {
+            $targetEntry = [PSCustomObject]@{ Start = $startSec; Size = $sizeLow }
+        }
+    }
+
+    if ($null -eq $targetEntry) {
+        if ($Optional) { return $null }
+        throw "No s'ha trobat el stream '$StreamName' dins del contenidor OLE2."
+    }
+
+    $rawStream = $null
+    if (($targetEntry.Size -lt $miniStreamCutoff) -and ($rootSize -gt 0) -and ([int64]$firstMiniFatSector -lt $maxReg) -and ($numMiniFatSectors -gt 0)) {
+        $miniFatBytes = Read-Ole2FatChain -SourceBytes $FileBytes -FatTable $fat -StartSector $firstMiniFatSector -SectorSize $sectorSize -IsMiniStream $false
+        $miniFat = New-Object 'System.Collections.Generic.List[uint32]'
+        for ($i = 0; $i + 4 -le $miniFatBytes.Length; $i += 4) {
+            $miniFat.Add([System.BitConverter]::ToUInt32($miniFatBytes, $i))
+        }
+
+        $miniStreamFull = Read-Ole2FatChain -SourceBytes $FileBytes -FatTable $fat -StartSector $rootStart -SectorSize $sectorSize -IsMiniStream $false
+        $miniStreamLen  = [Math]::Min($miniStreamFull.Length, [int]$rootSize)
+        $miniStream     = New-Object byte[] $miniStreamLen
+        [Array]::Copy($miniStreamFull, 0, $miniStream, 0, $miniStreamLen)
+
+        $rawStream = Read-Ole2FatChain -SourceBytes $miniStream -FatTable $miniFat -StartSector $targetEntry.Start -SectorSize $miniSectorSize -IsMiniStream $true
+    } else {
+        $rawStream = Read-Ole2FatChain -SourceBytes $FileBytes -FatTable $fat -StartSector $targetEntry.Start -SectorSize $sectorSize -IsMiniStream $false
+    }
+
+    $finalLen = [Math]::Min($rawStream.Length, [int]$targetEntry.Size)
+    $result   = New-Object byte[] $finalLen
+    [Array]::Copy($rawStream, 0, $result, 0, $finalLen)
+    return ,$result
+}
+
+function New-DefaultBiff5Palette {
+    $rgbHex = @(
+        0x000000, 0xFFFFFF, 0xFF0000, 0x00FF00, 0x0000FF, 0xFFFF00, 0xFF00FF, 0x00FFFF,
+        0x000000, 0xFFFFFF, 0xFF0000, 0x00FF00, 0x0000FF, 0xFFFF00, 0xFF00FF, 0x00FFFF,
+        0x800000, 0x008000, 0x000080, 0x808000, 0x800080, 0x008080, 0xC0C0C0, 0x808080,
+        0x9999FF, 0x993366, 0xFFFFCC, 0xCCFFFF, 0x660066, 0xFF8080, 0x0066CC, 0xCCCCFF,
+        0x000080, 0xFF00FF, 0xFFFF00, 0x00FFFF, 0x800080, 0x800000, 0x008080, 0x0000FF,
+        0x00CCFF, 0xCCFFFF, 0xCCFFCC, 0xFFFF99, 0x99CCFF, 0xFF99CC, 0xCC99FF, 0xFFCC99,
+        0x3366FF, 0x33CCCC, 0x99CC00, 0xFFCC00, 0xFF9900, 0xFF6600, 0x666699, 0x969696,
+        0x003366, 0x339966, 0x003300, 0x333300, 0x993300, 0x993366, 0x333399, 0x333333
+    )
+    $pal = @{}
+    for ($i = 0; $i -lt $rgbHex.Count; $i++) {
+        $c = $rgbHex[$i]
+        $r = ($c -shr 16) -band 0xFF
+        $g = ($c -shr 8)  -band 0xFF
+        $b = $c -band 0xFF
+        $pal[$i] = $r + ($g -shl 8) + ($b -shl 16)
+    }
+    return $pal
+}
+
+function Get-BuiltInBiff5Formats {
+    param([string]$CurrencySymbol = '€')
+    $cur = $CurrencySymbol -replace '"', ''
+    return @{
+        0  = 'General'
+        1  = '0'
+        2  = '0.00'
+        3  = '#,##0'
+        4  = '#,##0.00'
+        5  = "#,##0 `"$cur`";-#,##0 `"$cur`""
+        6  = "#,##0 `"$cur`";[Red]-#,##0 `"$cur`""
+        7  = "#,##0.00 `"$cur`";-#,##0.00 `"$cur`""
+        8  = "#,##0.00 `"$cur`";[Red]-#,##0.00 `"$cur`""
+        9  = '0%'
+        10 = '0.00%'
+        11 = '0.00E+00'
+        12 = '# ?/?'
+        13 = '# ??/??'
+        14 = 'dd/mm/yyyy'
+        15 = 'd-mmm-yy'
+        16 = 'd-mmm'
+        17 = 'mmm-yy'
+        18 = 'h:mm AM/PM'
+        19 = 'h:mm:ss AM/PM'
+        20 = 'h:mm'
+        21 = 'h:mm:ss'
+        22 = 'dd/mm/yyyy h:mm'
+        37 = '#,##0_);(#,##0)'
+        38 = '#,##0_);[Red](#,##0)'
+        39 = '#,##0.00_);(#,##0.00)'
+        40 = '#,##0.00_);[Red](#,##0.00)'
+        41 = '_(* #,##0_);_(* (#,##0);_(* "-"_);_(@_)'
+        42 = "_(* #,##0 `"$cur`"_);_(* (-#,##0 `"$cur`");_(* `"-`" `"$cur`"_);_(@_)"
+        43 = '_(* #,##0.00_);_(* (#,##0.00);_(* "-"??_);_(@_)'
+        44 = "_(* #,##0.00 `"$cur`"_);_(* (-#,##0.00 `"$cur`");_(* `"-`"?? `"$cur`"_);_(@_)"
+        45 = 'mm:ss'
+        46 = '[h]:mm:ss'
+        47 = 'mm:ss.0'
+        48 = '##0.0E+0'
+        49 = '@'
+    }
+}
+
+function ConvertFrom-BiffRkBytes {
+    param([byte[]]$Bytes, [int]$Offset)
+    $b0       = $Bytes[$Offset]
+    $isDiv100 = (($b0 -band 0x01) -ne 0)
+    $isInt    = (($b0 -band 0x02) -ne 0)
+    if ($isInt) {
+        $raw = [System.BitConverter]::ToInt32($Bytes, $Offset)
+        $val = [double](($raw -band (-4)) / 4)
+    } else {
+        $d    = New-Object byte[] 8
+        $d[4] = [byte]($b0 -band 0xFC)
+        $d[5] = $Bytes[$Offset + 1]
+        $d[6] = $Bytes[$Offset + 2]
+        $d[7] = $Bytes[$Offset + 3]
+        $val  = [System.BitConverter]::ToDouble($d, 0)
+    }
+    if ($isDiv100) { $val = $val / 100.0 }
+    return $val
+}
+
+function Get-BiffErrorText {
+    param([byte]$Code)
+    switch ($Code) {
+        0x00 { return '#NULL!' }
+        0x07 { return '#DIV/0!' }
+        0x0F { return '#VALUE!' }
+        0x17 { return '#REF!' }
+        0x1D { return '#NAME?' }
+        0x24 { return '#NUM!' }
+        0x2A { return '#N/A' }
+        default { return '#ERROR!' }
+    }
+}
+
+function Test-IsDateFormatString {
+    param([string]$Fmt)
+    if ([string]::IsNullOrWhiteSpace($Fmt)) { return $false }
+    $clean = $Fmt -replace '"[^"]*"', '' -replace '\\.', '' -replace '\[[^\]]*\]', '' -replace '(?i)general', ''
+    return ($clean -match '(?i)[ymdhs]')
+}
+
+function Read-Biff5Workbook {
+    param(
+        [byte[]]$BookBytes,
+        [string]$DefaultCurrency = '€'
+    )
+
+    $encoding    = [System.Text.Encoding]::GetEncoding(1252)
+    $is1904      = $false
+    $palette     = New-DefaultBiff5Palette
+    $formats     = Get-BuiltInBiff5Formats -CurrencySymbol $DefaultCurrency
+    $fonts       = New-Object 'System.Collections.Generic.List[object]'
+    $xfs         = New-Object 'System.Collections.Generic.List[object]'
+    $boundSheets = New-Object 'System.Collections.Generic.List[object]'
+
+    # 1. Workbook Globals
+    $pos   = 0
+    $depth = 0
+    while ($pos + 4 -le $BookBytes.Length) {
+        $recType = [int][System.BitConverter]::ToUInt16($BookBytes, $pos)
+        $recLen  = [int][System.BitConverter]::ToUInt16($BookBytes, $pos + 2)
+        $p       = $pos + 4
+        if ($p + $recLen -gt $BookBytes.Length) { break }
+
+        if ($recType -eq 0x0809) {
+            $depth++
+        } elseif ($recType -eq 0x000A) {
+            $depth--
+            if ($depth -le 0) { break }
+        } elseif ($depth -eq 1) {
+            switch ($recType) {
+                0x002F { # FILEPASS (fitxer xifrat amb contrasenya)
+                    throw 'Fitxer BIFF5 protegit amb contrasenya (FILEPASS).'
+                }
+                0x0042 { # CODEPAGE
+                    if ($recLen -ge 2) {
+                        $cp = [int][System.BitConverter]::ToUInt16($BookBytes, $p)
+                        if ($cp -eq 32768) { $cp = 10000 }
+                        try { $encoding = [System.Text.Encoding]::GetEncoding($cp) } catch { }
+                    }
+                }
+                0x0022 { # DATEMODE
+                    if ($recLen -ge 2) {
+                        $is1904 = ([System.BitConverter]::ToUInt16($BookBytes, $p) -eq 1)
+                    }
+                }
+                0x0092 { # PALETTE
+                    if ($recLen -ge 2) {
+                        $ccv = [int][System.BitConverter]::ToUInt16($BookBytes, $p)
+                        for ($k = 0; $k -lt $ccv; $k++) {
+                            $cOff = $p + 2 + ($k * 4)
+                            if ($cOff + 3 -gt $p + $recLen) { break }
+                            $r = [int]$BookBytes[$cOff]
+                            $g = [int]$BookBytes[$cOff + 1]
+                            $b = [int]$BookBytes[$cOff + 2]
+                            $palette[8 + $k] = $r + ($g -shl 8) + ($b -shl 16)
+                        }
+                    }
+                }
+                0x0031 { # FONT (índex 4 reservat a Excel)
+                    if ($recLen -ge 15) {
+                        if ($fonts.Count -eq 4) { $fonts.Add($null) }
+                        $dyHeight = [int][System.BitConverter]::ToUInt16($BookBytes, $p)
+                        $grbit    = [int][System.BitConverter]::ToUInt16($BookBytes, $p + 2)
+                        $icv      = [int][System.BitConverter]::ToUInt16($BookBytes, $p + 4)
+                        $bls      = [int][System.BitConverter]::ToUInt16($BookBytes, $p + 6)
+                        $uls      = [int]$BookBytes[$p + 10]
+                        $cch      = [Math]::Max(0, [Math]::Min([int]$BookBytes[$p + 14], $recLen - 15))
+                        $fName    = if ($cch -gt 0) { $encoding.GetString($BookBytes, $p + 15, $cch) } else { '' }
+
+                        $isBold   = ($bls -ge 600) -or (($grbit -band 0x0001) -ne 0)
+                        $isItalic = (($grbit -band 0x0002) -ne 0)
+                        $isStrike = (($grbit -band 0x0008) -ne 0)
+                        if ($uls -eq 0 -and (($grbit -band 0x0004) -ne 0)) { $uls = 1 }
+
+                        $fonts.Add([PSCustomObject]@{
+                            Name      = $fName
+                            Size      = [Math]::Round($dyHeight / 20.0, 1)
+                            Bold      = $isBold
+                            Italic    = $isItalic
+                            Strike    = $isStrike
+                            Underline = $uls
+                            ColorIdx  = $icv
+                        })
+                    }
+                }
+                0x041E { # FORMAT
+                    if ($recLen -ge 3) {
+                        $fmtIdx = [int][System.BitConverter]::ToUInt16($BookBytes, $p)
+                        $fLen   = [Math]::Max(0, [Math]::Min([int]$BookBytes[$p + 2], $recLen - 3))
+                        $fStr   = if ($fLen -gt 0) { $encoding.GetString($BookBytes, $p + 3, $fLen) } else { '' }
+                        $formats[$fmtIdx] = $fStr
+                    }
+                }
+                0x00E0 { # XF (16 bytes en BIFF5)
+                    if ($recLen -ge 16) {
+                        $ifnt        = [int][System.BitConverter]::ToUInt16($BookBytes, $p)
+                        $ifmt        = [int][System.BitConverter]::ToUInt16($BookBytes, $p + 2)
+                        $alignByte   = [int]$BookBytes[$p + 6]
+                        $colorWord   = [int][System.BitConverter]::ToUInt16($BookBytes, $p + 8)
+                        $fillBotWord = [int][System.BitConverter]::ToUInt16($BookBytes, $p + 10)
+                        $topLRWord   = [int][System.BitConverter]::ToUInt16($BookBytes, $p + 12)
+                        $lrColWord   = [int][System.BitConverter]::ToUInt16($BookBytes, $p + 14)
+
+                        $xfs.Add([PSCustomObject]@{
+                            FontIdx     = $ifnt
+                            FmtIdx      = $ifmt
+                            HAlign      = ($alignByte -band 0x07)
+                            WrapText    = (($alignByte -band 0x08) -ne 0)
+                            VAlign      = (($alignByte -shr 4) -band 0x07)
+                            IcvFore     = ($colorWord -band 0x7F)
+                            IcvBack     = (($colorWord -shr 7) -band 0x7F)
+                            FillPattern = ($fillBotWord -band 0x3F)
+                            DgBottom    = (($fillBotWord -shr 6) -band 0x07)
+                            IcvBottom   = (($fillBotWord -shr 9) -band 0x7F)
+                            DgTop       = ($topLRWord -band 0x07)
+                            DgLeft      = (($topLRWord -shr 3) -band 0x07)
+                            DgRight     = (($topLRWord -shr 6) -band 0x07)
+                            IcvTop      = (($topLRWord -shr 9) -band 0x7F)
+                            IcvLeft     = ($lrColWord -band 0x7F)
+                            IcvRight    = (($lrColWord -shr 7) -band 0x7F)
+                        })
+                    }
+                }
+                0x0085 { # BOUNDSHEET
+                    if ($recLen -ge 7) {
+                        $absPos    = [int][System.BitConverter]::ToUInt32($BookBytes, $p)
+                        $sheetType = $BookBytes[$p + 5]
+                        $nameLen   = [Math]::Max(0, [Math]::Min([int]$BookBytes[$p + 6], $recLen - 7))
+                        $name      = if ($nameLen -gt 0) { $encoding.GetString($BookBytes, $p + 7, $nameLen) } else { 'Full' }
+                        if ($sheetType -eq 0) {
+                            $boundSheets.Add([PSCustomObject]@{ Name = $name; Offset = $absPos })
+                        }
+                    }
+                }
+            }
+        }
+        $pos = $p + $recLen
+    }
+
+    $dateXfSet = New-Object 'System.Collections.Generic.HashSet[int]'
+    for ($xf = 0; $xf -lt $xfs.Count; $xf++) {
+        $fi = $xfs[$xf].FmtIdx
+        if (($fi -ge 14 -and $fi -le 22) -or ($fi -ge 45 -and $fi -le 47)) {
+            [void]$dateXfSet.Add($xf)
+        } elseif ($formats.ContainsKey($fi) -and (Test-IsDateFormatString $formats[$fi])) {
+            [void]$dateXfSet.Add($xf)
+        }
+    }
+
+    # 2. Lectura de cada full
+    $sheetsOut = New-Object 'System.Collections.Generic.List[object]'
+    foreach ($bs in $boundSheets) {
+        $cells       = New-Object 'System.Collections.Generic.List[object]'
+        $styledEmpty = New-Object 'System.Collections.Generic.List[object]'
+        $colInfos    = New-Object 'System.Collections.Generic.List[object]'
+        $maxRow      = -1
+        $maxCol      = -1
+        $pendingF    = $null
+
+        $pos   = $bs.Offset
+        $depth = 0
+        while ($pos + 4 -le $BookBytes.Length) {
+            $recType = [int][System.BitConverter]::ToUInt16($BookBytes, $pos)
+            $recLen  = [int][System.BitConverter]::ToUInt16($BookBytes, $pos + 2)
+            $p       = $pos + 4
+            if ($p + $recLen -gt $BookBytes.Length) { break }
+
+            if ($recType -eq 0x0809) {
+                $depth++
+            } elseif ($recType -eq 0x000A) {
+                $depth--
+                if ($depth -le 0) { break }
+            } elseif ($depth -eq 1) {
+                if ($recType -ne 0x0207) { $pendingF = $null }
+
+                switch ($recType) {
+                    0x007D { # COLINFO
+                        if ($recLen -ge 10) {
+                            $cFirst = [int][System.BitConverter]::ToUInt16($BookBytes, $p)
+                            $cLast  = [int][System.BitConverter]::ToUInt16($BookBytes, $p + 2)
+                            $coldx  = [int][System.BitConverter]::ToUInt16($BookBytes, $p + 4)
+                            $grbit  = [int][System.BitConverter]::ToUInt16($BookBytes, $p + 8)
+                            $colInfos.Add([PSCustomObject]@{
+                                First  = $cFirst
+                                Last   = $cLast
+                                Width  = [Math]::Round($coldx / 256.0, 2)
+                                Hidden = (($grbit -band 0x0001) -ne 0)
+                            })
+                        }
+                    }
+                    0x0201 { # BLANK
+                        if ($recLen -ge 6) {
+                            $r  = [int][System.BitConverter]::ToUInt16($BookBytes, $p)
+                            $c  = [int][System.BitConverter]::ToUInt16($BookBytes, $p + 2)
+                            $xf = [int][System.BitConverter]::ToUInt16($BookBytes, $p + 4)
+                            $styledEmpty.Add([PSCustomObject]@{ R = $r; C = $c; Xf = $xf })
+                        }
+                    }
+                    0x00BE { # MULBLANK
+                        if ($recLen -ge 8) {
+                            $r        = [int][System.BitConverter]::ToUInt16($BookBytes, $p)
+                            $firstCol = [int][System.BitConverter]::ToUInt16($BookBytes, $p + 2)
+                            $lastCol  = [int][System.BitConverter]::ToUInt16($BookBytes, $p + $recLen - 2)
+                            $nCols    = $lastCol - $firstCol + 1
+                            for ($k = 0; $k -lt $nCols; $k++) {
+                                $ePos = $p + 4 + ($k * 2)
+                                if ($ePos + 2 -gt $p + $recLen - 2) { break }
+                                $xf = [int][System.BitConverter]::ToUInt16($BookBytes, $ePos)
+                                $styledEmpty.Add([PSCustomObject]@{ R = $r; C = ($firstCol + $k); Xf = $xf })
+                            }
+                        }
+                    }
+                    0x0203 { # NUMBER
+                        if ($recLen -ge 14) {
+                            $r  = [int][System.BitConverter]::ToUInt16($BookBytes, $p)
+                            $c  = [int][System.BitConverter]::ToUInt16($BookBytes, $p + 2)
+                            $xf = [int][System.BitConverter]::ToUInt16($BookBytes, $p + 4)
+                            $v  = [System.BitConverter]::ToDouble($BookBytes, $p + 6)
+                            if ($is1904 -and $dateXfSet.Contains($xf)) { $v += 1462.0 }
+                            $cells.Add([PSCustomObject]@{ R = $r; C = $c; Val = $v; Xf = $xf })
+                            if ($r -gt $maxRow) { $maxRow = $r }
+                            if ($c -gt $maxCol) { $maxCol = $c }
+                        }
+                    }
+                    0x027E { # RK
+                        if ($recLen -ge 10) {
+                            $r  = [int][System.BitConverter]::ToUInt16($BookBytes, $p)
+                            $c  = [int][System.BitConverter]::ToUInt16($BookBytes, $p + 2)
+                            $xf = [int][System.BitConverter]::ToUInt16($BookBytes, $p + 4)
+                            $v  = ConvertFrom-BiffRkBytes -Bytes $BookBytes -Offset ($p + 6)
+                            if ($is1904 -and $dateXfSet.Contains($xf)) { $v += 1462.0 }
+                            $cells.Add([PSCustomObject]@{ R = $r; C = $c; Val = $v; Xf = $xf })
+                            if ($r -gt $maxRow) { $maxRow = $r }
+                            if ($c -gt $maxCol) { $maxCol = $c }
+                        }
+                    }
+                    0x00BD { # MULRK
+                        if ($recLen -ge 12) {
+                            $r        = [int][System.BitConverter]::ToUInt16($BookBytes, $p)
+                            $firstCol = [int][System.BitConverter]::ToUInt16($BookBytes, $p + 2)
+                            $lastCol  = [int][System.BitConverter]::ToUInt16($BookBytes, $p + $recLen - 2)
+                            $nCols    = $lastCol - $firstCol + 1
+                            for ($k = 0; $k -lt $nCols; $k++) {
+                                $ePos = $p + 4 + ($k * 6)
+                                if ($ePos + 6 -gt $p + $recLen - 2) { break }
+                                $xf = [int][System.BitConverter]::ToUInt16($BookBytes, $ePos)
+                                $v  = ConvertFrom-BiffRkBytes -Bytes $BookBytes -Offset ($ePos + 2)
+                                $c  = $firstCol + $k
+                                if ($is1904 -and $dateXfSet.Contains($xf)) { $v += 1462.0 }
+                                $cells.Add([PSCustomObject]@{ R = $r; C = $c; Val = $v; Xf = $xf })
+                                if ($r -gt $maxRow) { $maxRow = $r }
+                                if ($c -gt $maxCol) { $maxCol = $c }
+                            }
+                        }
+                    }
+                    { $_ -in @(0x0204, 0x00D6) } { # LABEL / RSTRING
+                        if ($recLen -ge 8) {
+                            $r    = [int][System.BitConverter]::ToUInt16($BookBytes, $p)
+                            $c    = [int][System.BitConverter]::ToUInt16($BookBytes, $p + 2)
+                            $xf   = [int][System.BitConverter]::ToUInt16($BookBytes, $p + 4)
+                            $sLen = [Math]::Max(0, [Math]::Min([int][System.BitConverter]::ToUInt16($BookBytes, $p + 6), $recLen - 8))
+                            $txt  = if ($sLen -gt 0) { $encoding.GetString($BookBytes, $p + 8, $sLen) } else { '' }
+                            $cells.Add([PSCustomObject]@{ R = $r; C = $c; Val = $txt; Xf = $xf })
+                            if ($r -gt $maxRow) { $maxRow = $r }
+                            if ($c -gt $maxCol) { $maxCol = $c }
+                        }
+                    }
+                    0x0205 { # BOOLERR
+                        if ($recLen -ge 8) {
+                            $r     = [int][System.BitConverter]::ToUInt16($BookBytes, $p)
+                            $c     = [int][System.BitConverter]::ToUInt16($BookBytes, $p + 2)
+                            $xf    = [int][System.BitConverter]::ToUInt16($BookBytes, $p + 4)
+                            $valB  = $BookBytes[$p + 6]
+                            $isErr = $BookBytes[$p + 7]
+                            $v     = if ($isErr -eq 0) { [bool]($valB -ne 0) } else { Get-BiffErrorText $valB }
+                            $cells.Add([PSCustomObject]@{ R = $r; C = $c; Val = $v; Xf = $xf })
+                            if ($r -gt $maxRow) { $maxRow = $r }
+                            if ($c -gt $maxCol) { $maxCol = $c }
+                        }
+                    }
+                    { $_ -in @(0x0006, 0x0406) } { # FORMULA (valor en memòria cau)
+                        if ($recLen -ge 20) {
+                            $r  = [int][System.BitConverter]::ToUInt16($BookBytes, $p)
+                            $c  = [int][System.BitConverter]::ToUInt16($BookBytes, $p + 2)
+                            $xf = [int][System.BitConverter]::ToUInt16($BookBytes, $p + 4)
+
+                            if ($BookBytes[$p + 12] -eq 0xFF -and $BookBytes[$p + 13] -eq 0xFF) {
+                                $kind = $BookBytes[$p + 6]
+                                if ($kind -eq 0x00) {
+                                    $pendingF = [PSCustomObject]@{ R = $r; C = $c; Xf = $xf }
+                                } elseif ($kind -eq 0x01) {
+                                    $cells.Add([PSCustomObject]@{ R = $r; C = $c; Val = [bool]($BookBytes[$p + 8] -ne 0); Xf = $xf })
+                                } elseif ($kind -eq 0x02) {
+                                    $cells.Add([PSCustomObject]@{ R = $r; C = $c; Val = (Get-BiffErrorText $BookBytes[$p + 8]); Xf = $xf })
+                                } else {
+                                    $cells.Add([PSCustomObject]@{ R = $r; C = $c; Val = ''; Xf = $xf })
+                                }
+                            } else {
+                                $v = [System.BitConverter]::ToDouble($BookBytes, $p + 6)
+                                if ($is1904 -and $dateXfSet.Contains($xf)) { $v += 1462.0 }
+                                $cells.Add([PSCustomObject]@{ R = $r; C = $c; Val = $v; Xf = $xf })
+                            }
+                            if ($r -gt $maxRow) { $maxRow = $r }
+                            if ($c -gt $maxCol) { $maxCol = $c }
+                        }
+                    }
+                    0x0207 { # STRING (resultat textual del FORMULA anterior)
+                        if ($null -ne $pendingF -and $recLen -ge 2) {
+                            $sLen = [Math]::Max(0, [Math]::Min([int][System.BitConverter]::ToUInt16($BookBytes, $p), $recLen - 2))
+                            $txt  = if ($sLen -gt 0) { $encoding.GetString($BookBytes, $p + 2, $sLen) } else { '' }
+                            $cells.Add([PSCustomObject]@{ R = $pendingF.R; C = $pendingF.C; Val = $txt; Xf = $pendingF.Xf })
+                            $pendingF = $null
+                        }
+                    }
+                }
+            }
+            $pos = $p + $recLen
+        }
+
+        $sheetsOut.Add([PSCustomObject]@{
+            Name        = $bs.Name
+            MaxRow      = $maxRow
+            MaxCol      = $maxCol
+            Cells       = $cells
+            StyledEmpty = $styledEmpty
+            ColInfos    = $colInfos
+        })
+    }
+
+    return [PSCustomObject]@{
+        Palette = $palette
+        Formats = $formats
+        Fonts   = $fonts
+        Xfs     = $xfs
+        Sheets  = $sheetsOut
+    }
+}
+
+function Get-ExcelIntlValue {
+    param($ExcelApp, [int]$Index, [string]$Fallback)
+    try {
+        $v = $ExcelApp.International($Index)
+        if ($null -ne $v -and -not ($v -is [System.Array])) { return [string]$v }
+    } catch { }
+    try {
+        $arr = $ExcelApp.International
+        if ($arr -is [System.Array]) {
+            $lb = $arr.GetLowerBound(0)
+            return [string]$arr.GetValue($lb + $Index - 1)
+        }
+    } catch { }
+    return $Fallback
+}
+
+function Get-ExcelLocaleTokens {
+    param($ExcelApp)
+    return [PSCustomObject]@{
+        Dec      = Get-ExcelIntlValue $ExcelApp 3  '.'
+        Tho      = Get-ExcelIntlValue $ExcelApp 4  ','
+        Year     = Get-ExcelIntlValue $ExcelApp 19 'y'
+        Month    = Get-ExcelIntlValue $ExcelApp 20 'm'
+        Day      = Get-ExcelIntlValue $ExcelApp 21 'd'
+        Hour     = Get-ExcelIntlValue $ExcelApp 22 'h'
+        Minute   = Get-ExcelIntlValue $ExcelApp 23 'm'
+        Second   = Get-ExcelIntlValue $ExcelApp 24 's'
+        Currency = Get-ExcelIntlValue $ExcelApp 25 '€'
+        General  = Get-ExcelIntlValue $ExcelApp 26 'General'
+    }
+}
+
+function ConvertTo-ExcelLocalFormat {
+    param(
+        [string]$InvariantFmt,
+        [object]$Intl
+    )
+
+    if ([string]::IsNullOrWhiteSpace($InvariantFmt)) { return $null }
+    if ($InvariantFmt -match '^(?i)general$') { return $Intl.General }
+
+    $sections = New-Object 'System.Collections.Generic.List[string]'
+    $cur      = New-Object System.Text.StringBuilder
+    $inQuotes = $false
+    for ($i = 0; $i -lt $InvariantFmt.Length; $i++) {
+        $ch = $InvariantFmt[$i]
+        if ($ch -eq '"') {
+            $inQuotes = -not $inQuotes
+            [void]$cur.Append($ch)
+        } elseif (-not $inQuotes -and $ch -eq '\' -and ($i + 1) -lt $InvariantFmt.Length) {
+            [void]$cur.Append($ch)
+            [void]$cur.Append($InvariantFmt[$i + 1])
+            $i++
+        } elseif (-not $inQuotes -and $ch -eq ';') {
+            $sections.Add($cur.ToString())
+            $cur.Length = 0
+        } else {
+            [void]$cur.Append($ch)
+        }
+    }
+    $sections.Add($cur.ToString())
+
+    $outSections = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($sec in $sections) {
+        $isDateSec = Test-IsDateFormatString $sec
+        $sb        = New-Object System.Text.StringBuilder
+        $inQ       = $false
+        $len       = $sec.Length
+
+        for ($i = 0; $i -lt $len; $i++) {
+            $ch = $sec[$i]
+
+            if ($ch -eq '"') {
+                $inQ = -not $inQ
+                [void]$sb.Append($ch)
+                continue
+            }
+            if ($inQ) {
+                [void]$sb.Append($ch)
+                continue
+            }
+
+            if (($ch -eq '\' -or $ch -eq '_' -or $ch -eq '*') -and ($i + 1) -lt $len) {
+                [void]$sb.Append($ch)
+                [void]$sb.Append($sec[$i + 1])
+                $i++
+                continue
+            }
+
+            if ($ch -eq '[') {
+                $closeIdx = $sec.IndexOf(']', $i)
+                if ($closeIdx -gt $i) {
+                    $token = $sec.Substring($i, $closeIdx - $i + 1)
+                    if ($token -match '^(?i)\[(h+|m+|s+)\]$') {
+                        $inner   = $Matches[1]
+                        $repChar = switch ($inner[0].ToString().ToLowerInvariant()) {
+                            'h' { $Intl.Hour }
+                            'm' { $Intl.Minute }
+                            's' { $Intl.Second }
+                        }
+                        [void]$sb.Append('[' + ($repChar * $inner.Length) + ']')
+                    } else {
+                        [void]$sb.Append($token)
+                    }
+                    $i = $closeIdx
+                    continue
+                }
+            }
+
+            if (($i + 7) -le $len -and $sec.Substring($i, 7) -match '^(?i)general$') {
+                [void]$sb.Append($Intl.General)
+                $i += 6
+                continue
+            }
+
+            if ($isDateSec) {
+                if (($i + 5) -le $len -and $sec.Substring($i, 5) -match '^(?i)am/pm$') {
+                    [void]$sb.Append($sec.Substring($i, 5))
+                    $i += 4
+                    continue
+                }
+                if (($i + 3) -le $len -and $sec.Substring($i, 3) -match '^(?i)a/p$') {
+                    [void]$sb.Append($sec.Substring($i, 3))
+                    $i += 2
+                    continue
+                }
+                switch ($ch.ToString().ToLowerInvariant()) {
+                    'y' { [void]$sb.Append($Intl.Year) }
+                    'd' { [void]$sb.Append($Intl.Day) }
+                    'h' { [void]$sb.Append($Intl.Hour) }
+                    's' { [void]$sb.Append($Intl.Second) }
+                    'm' { [void]$sb.Append($Intl.Month) }
+                    '.' { [void]$sb.Append($Intl.Dec) }
+                    default { [void]$sb.Append($ch) }
+                }
+            } else {
+                if ($ch -eq '.') {
+                    [void]$sb.Append($Intl.Dec)
+                } elseif ($ch -eq ',') {
+                    [void]$sb.Append($Intl.Tho)
+                } else {
+                    [void]$sb.Append($ch)
+                }
+            }
+        }
+        $outSections.Add($sb.ToString())
+    }
+
+    return ($outSections -join ';')
+}
+
+function ConvertTo-ContiguousRectangles {
+    param([System.Collections.Generic.List[object]]$Coords)
+
+    $rects = New-Object 'System.Collections.Generic.List[object]'
+    if ($null -eq $Coords -or $Coords.Count -eq 0) { return ,$rects }
+
+    $byRow = @{}
+    foreach ($pt in $Coords) {
+        if (-not $byRow.ContainsKey($pt.R)) {
+            $byRow[$pt.R] = New-Object 'System.Collections.Generic.HashSet[int]'
+        }
+        [void]$byRow[$pt.R].Add($pt.C)
+    }
+
+    $hRuns = New-Object 'System.Collections.Generic.List[object]'
+    foreach ($r in ($byRow.Keys | Sort-Object)) {
+        $cols   = @($byRow[$r] | Sort-Object)
+        $cStart = $cols[0]
+        $cPrev  = $cols[0]
+        for ($i = 1; $i -lt $cols.Count; $i++) {
+            $cCur = $cols[$i]
+            if ($cCur -eq ($cPrev + 1)) {
+                $cPrev = $cCur
+            } else {
+                $hRuns.Add([PSCustomObject]@{ R1 = $r; R2 = $r; C1 = $cStart; C2 = $cPrev })
+                $cStart = $cCur
+                $cPrev  = $cCur
+            }
+        }
+        $hRuns.Add([PSCustomObject]@{ R1 = $r; R2 = $r; C1 = $cStart; C2 = $cPrev })
+    }
+
+    $sortedRuns = @($hRuns | Sort-Object C1, C2, R1)
+    $cur = $sortedRuns[0]
+    for ($i = 1; $i -lt $sortedRuns.Count; $i++) {
+        $nxt = $sortedRuns[$i]
+        if ($nxt.C1 -eq $cur.C1 -and $nxt.C2 -eq $cur.C2 -and $nxt.R1 -eq ($cur.R2 + 1)) {
+            $cur.R2 = $nxt.R2
+        } else {
+            $rects.Add($cur)
+            $cur = $nxt
+        }
+    }
+    $rects.Add($cur)
+
+    return ,$rects
+}
+
+function Set-ExcelBorderEdge {
+    param(
+        $BorderObj,
+        [int]$DgStyle,
+        [int]$ColorIdx,
+        [hashtable]$Palette
+    )
+    if ($DgStyle -le 0) { return }
+    switch ($DgStyle) {
+        1 { $BorderObj.LineStyle = 1;     $BorderObj.Weight = 2 }      # Thin
+        2 { $BorderObj.LineStyle = 1;     $BorderObj.Weight = -4138 }  # Medium
+        3 { $BorderObj.LineStyle = -4115; $BorderObj.Weight = 2 }      # Dashed
+        4 { $BorderObj.LineStyle = -4118; $BorderObj.Weight = 2 }      # Dotted
+        5 { $BorderObj.LineStyle = 1;     $BorderObj.Weight = 4 }      # Thick
+        6 { $BorderObj.LineStyle = -4119; $BorderObj.Weight = 4 }      # Double
+        7 { $BorderObj.LineStyle = 1;     $BorderObj.Weight = 1 }      # Hair
+    }
+    if ($ColorIdx -lt 64 -and $Palette.ContainsKey($ColorIdx)) {
+        try { $BorderObj.Color = $Palette[$ColorIdx] } catch { }
+    }
+}
+
+function Apply-XfStyleToRange {
+    param(
+        $RangeObj,
+        [object]$Xf,
+        [object]$ParsedWb,
+        [object]$Intl
+    )
+
+    if ($Xf.FmtIdx -ne 0 -and $ParsedWb.Formats.ContainsKey($Xf.FmtIdx)) {
+        $rawFmt   = [string]$ParsedWb.Formats[$Xf.FmtIdx]
+        $localFmt = ConvertTo-ExcelLocalFormat -InvariantFmt $rawFmt -Intl $Intl
+        if (-not [string]::IsNullOrWhiteSpace($localFmt)) {
+            try {
+                $RangeObj.NumberFormatLocal = $localFmt
+            } catch {
+                $noColor = $localFmt -replace '\[(?i)(black|blue|cyan|green|magenta|red|white|yellow)\]', ''
+                try {
+                    $RangeObj.NumberFormatLocal = $noColor
+                } catch {
+                    try { $RangeObj.NumberFormat = $rawFmt } catch { }
+                }
+            }
+        }
+    }
+
+    if ($Xf.FontIdx -ge 0 -and $Xf.FontIdx -lt $ParsedWb.Fonts.Count) {
+        $f = $ParsedWb.Fonts[$Xf.FontIdx]
+        if ($null -ne $f) {
+            try {
+                if (-not [string]::IsNullOrWhiteSpace($f.Name)) { $RangeObj.Font.Name = $f.Name }
+                if ($f.Size -ge 4 -and $f.Size -le 409) { $RangeObj.Font.Size = $f.Size }
+                if ($f.Bold)   { $RangeObj.Font.Bold          = $true }
+                if ($f.Italic) { $RangeObj.Font.Italic        = $true }
+                if ($f.Strike) { $RangeObj.Font.Strikethrough = $true }
+                switch ($f.Underline) {
+                    1    { $RangeObj.Font.Underline = 2 }
+                    2    { $RangeObj.Font.Underline = -4119 }
+                    0x21 { $RangeObj.Font.Underline = 4 }
+                    0x22 { $RangeObj.Font.Underline = 5 }
+                }
+                if ($f.ColorIdx -lt 64 -and $ParsedWb.Palette.ContainsKey($f.ColorIdx)) {
+                    $RangeObj.Font.Color = $ParsedWb.Palette[$f.ColorIdx]
+                }
+            } catch { }
+        }
+    }
+
+    try {
+        switch ($Xf.HAlign) {
+            1 { $RangeObj.HorizontalAlignment = -4131 }
+            2 { $RangeObj.HorizontalAlignment = -4108 }
+            3 { $RangeObj.HorizontalAlignment = -4152 }
+            4 { $RangeObj.HorizontalAlignment = 5 }
+            5 { $RangeObj.HorizontalAlignment = -4130 }
+            6 { $RangeObj.HorizontalAlignment = 7 }
+        }
+        switch ($Xf.VAlign) {
+            0 { $RangeObj.VerticalAlignment = -4160 }
+            1 { $RangeObj.VerticalAlignment = -4108 }
+            3 { $RangeObj.VerticalAlignment = -4130 }
+        }
+        if ($Xf.WrapText) { $RangeObj.WrapText = $true }
+    } catch { }
+
+    if ($Xf.FillPattern -eq 1 -and $Xf.IcvFore -lt 64 -and $ParsedWb.Palette.ContainsKey($Xf.IcvFore)) {
+        try {
+            $RangeObj.Interior.Color = $ParsedWb.Palette[$Xf.IcvFore]
+        } catch { }
+    }
+}
+
+function Convert-TempBiff5WithPureParser {
+    param(
+        $ExcelApp,
+        [object]$Intl,
+        [byte[]]$BookBytes,
+        [string]$TempOutputPath
+    )
+
+    $parsed = Read-Biff5Workbook -BookBytes $BookBytes -DefaultCurrency $Intl.Currency
+    if ($parsed.Sheets.Count -eq 0) {
+        throw "No s'ha trobat cap full de càlcul dins el stream Book."
+    }
+
+    $wb             = $null
+    $prevUpdating   = $true
+    $prevCalc       = $null
+    $hasPrevCalc    = $false
+
+    try {
+        try { $prevUpdating = $ExcelApp.ScreenUpdating; $ExcelApp.ScreenUpdating = $false } catch { }
+        $wb = $ExcelApp.Workbooks.Add()
+        try { $prevCalc = $ExcelApp.Calculation; $hasPrevCalc = $true; $ExcelApp.Calculation = -4135 } catch { }
+
+        $usedNames = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+        $idx = 0
+
+        foreach ($sh in $parsed.Sheets) {
+            [System.Windows.Forms.Application]::DoEvents()
+            if ($script:CancelRequested) { throw "Cancel·lat per l'usuari." }
+
+            if ($idx -eq 0) {
+                $ws = $wb.Worksheets.Item(1)
+            } else {
+                $ws = $wb.Worksheets.Add([System.Reflection.Missing]::Value, $wb.Worksheets.Item($wb.Worksheets.Count))
+            }
+
+            $cleanName = ($sh.Name -replace '[\[\]\:\*\?\/\\]', '_').Trim()
+            if ([string]::IsNullOrWhiteSpace($cleanName)) { $cleanName = "Full$($idx + 1)" }
+            if ($cleanName.Length -gt 31) { $cleanName = $cleanName.Substring(0, 31) }
+            while (-not $usedNames.Add($cleanName)) {
+                $cleanName = ($cleanName.Substring(0, [Math]::Min(27, $cleanName.Length))) + '_' + ($idx + 1)
+            }
+            $ws.Name = $cleanName
+
+            if ($sh.MaxRow -ge 0 -and $sh.MaxCol -ge 0) {
+                $rows = $sh.MaxRow + 1
+                $cols = $sh.MaxCol + 1
+                $arr  = New-Object 'object[,]' $rows, $cols
+
+                foreach ($cell in $sh.Cells) {
+                    $val = $cell.Val
+                    if (($val -is [string]) -and $val.StartsWith('=')) {
+                        $val = "'" + $val
+                    }
+                    $arr[$cell.R, $cell.C] = $val
+                }
+                $ws.Range($ws.Cells.Item(1, 1), $ws.Cells.Item($rows, $cols)).Value2 = $arr
+            }
+
+            $xfGroups     = @{}
+            $borderedList = New-Object 'System.Collections.Generic.List[object]'
+            $allStyled    = New-Object 'System.Collections.Generic.List[object]'
+            foreach ($c in $sh.Cells)       { $allStyled.Add($c) }
+            foreach ($c in $sh.StyledEmpty) { $allStyled.Add($c) }
+
+            foreach ($sc in $allStyled) {
+                if ($sc.Xf -lt 0 -or $sc.Xf -ge $parsed.Xfs.Count) { continue }
+                $xfObj = $parsed.Xfs[$sc.Xf]
+
+                if (-not $xfGroups.ContainsKey($sc.Xf)) {
+                    $xfGroups[$sc.Xf] = New-Object 'System.Collections.Generic.List[object]'
+                }
+                $xfGroups[$sc.Xf].Add([PSCustomObject]@{ R = $sc.R; C = $sc.C })
+
+                if ($xfObj.DgTop -gt 0 -or $xfObj.DgBottom -gt 0 -or $xfObj.DgLeft -gt 0 -or $xfObj.DgRight -gt 0) {
+                    $borderedList.Add([PSCustomObject]@{ R = $sc.R; C = $sc.C; Xf = $xfObj })
+                }
+            }
+
+            foreach ($xfKey in $xfGroups.Keys) {
+                [System.Windows.Forms.Application]::DoEvents()
+                if ($script:CancelRequested) { throw "Cancel·lat per l'usuari." }
+
+                $xfObj = $parsed.Xfs[$xfKey]
+                $rects = ConvertTo-ContiguousRectangles -Coords $xfGroups[$xfKey]
+
+                foreach ($rect in $rects) {
+                    if ($rect.R1 -eq $rect.R2 -and $rect.C1 -eq $rect.C2) {
+                        $rng = $ws.Cells.Item($rect.R1 + 1, $rect.C1 + 1)
+                    } else {
+                        $rng = $ws.Range(
+                            $ws.Cells.Item($rect.R1 + 1, $rect.C1 + 1),
+                            $ws.Cells.Item($rect.R2 + 1, $rect.C2 + 1)
+                        )
+                    }
+                    Apply-XfStyleToRange -RangeObj $rng -Xf $xfObj -ParsedWb $parsed -Intl $Intl
+                }
+            }
+
+            foreach ($bc in $borderedList) {
+                $cellRng = $ws.Cells.Item($bc.R + 1, $bc.C + 1)
+                $xfObj   = $bc.Xf
+                if ($xfObj.DgLeft   -gt 0) { Set-ExcelBorderEdge $cellRng.Borders.Item(7)  $xfObj.DgLeft   $xfObj.IcvLeft   $parsed.Palette }
+                if ($xfObj.DgTop    -gt 0) { Set-ExcelBorderEdge $cellRng.Borders.Item(8)  $xfObj.DgTop    $xfObj.IcvTop    $parsed.Palette }
+                if ($xfObj.DgBottom -gt 0) { Set-ExcelBorderEdge $cellRng.Borders.Item(9)  $xfObj.DgBottom $xfObj.IcvBottom $parsed.Palette }
+                if ($xfObj.DgRight  -gt 0) { Set-ExcelBorderEdge $cellRng.Borders.Item(10) $xfObj.DgRight  $xfObj.IcvRight  $parsed.Palette }
+            }
+
+            foreach ($ci in $sh.ColInfos) {
+                for ($c = $ci.First; $c -le $ci.Last; $c++) {
+                    if ($c -lt 0 -or $c -gt 255) { continue }
+                    try {
+                        $colObj = $ws.Columns.Item($c + 1)
+                        if ($ci.Hidden) {
+                            $colObj.Hidden = $true
+                        } elseif ($ci.Width -gt 0) {
+                            $colObj.ColumnWidth = [Math]::Max(0.5, [Math]::Min(255.0, $ci.Width))
+                        }
+                    } catch { }
+                }
+            }
+
+            Release-ComObjectSafe $ws
+            $idx++
+        }
+
+        if ($hasPrevCalc) {
+            try { $ExcelApp.Calculation = $prevCalc } catch { }
+        }
+        if (Test-Path -LiteralPath $TempOutputPath) {
+            Remove-Item -LiteralPath $TempOutputPath -Force -ErrorAction SilentlyContinue
+        }
+        $wb.SaveAs($TempOutputPath, 51)
+    } finally {
+        if ($hasPrevCalc) {
+            try { $ExcelApp.Calculation = $prevCalc } catch { }
+        }
+        try { $ExcelApp.ScreenUpdating = $prevUpdating } catch { }
+        if ($null -ne $wb) {
+            try { $wb.Close($false) } catch { }
+            Release-ComObjectSafe $wb
+        }
+    }
+}
+
+#endregion
+
 #region Construcció de la GUI (Mode fàcil + Mode avançat)
 
 $cfg = Load-Config
@@ -593,7 +1673,6 @@ $easyLayout.RowCount    = 3
 [void]$easyLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 100)))
 [void]$easyLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
 
-# --- Capçalera Mode fàcil ---
 $easyHeader = New-Object System.Windows.Forms.TableLayoutPanel
 $easyHeader.Dock        = [System.Windows.Forms.DockStyle]::Top
 $easyHeader.AutoSize    = $true
@@ -620,7 +1699,6 @@ $easyHeader.Controls.Add($lblEasyTitle, 0, 0)
 $easyHeader.Controls.Add($btnToAdvanced, 1, 0)
 $easyLayout.Controls.Add($easyHeader, 0, 0)
 
-# --- Zona central d'arrossegament (Drop Zone) ---
 $dropZonePanel = New-Object System.Windows.Forms.Panel
 $dropZonePanel.Dock      = [System.Windows.Forms.DockStyle]::Fill
 $dropZonePanel.AllowDrop = $true
@@ -666,7 +1744,6 @@ $dropInnerLayout.Controls.Add($lblDropSub, 0, 1)
 $dropZonePanel.Controls.Add($dropInnerLayout)
 $easyLayout.Controls.Add($dropZonePanel, 0, 1)
 
-# --- Peu Mode fàcil: progrés, estat i botons ràpids ---
 $easyFooter = New-Object System.Windows.Forms.TableLayoutPanel
 $easyFooter.Dock        = [System.Windows.Forms.DockStyle]::Fill
 $easyFooter.AutoSize    = $true
@@ -724,7 +1801,6 @@ $rootLayout.Visible     = $false
 [void]$rootLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
 [void]$rootLayout.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
 
-# --- Fila 0: Barra superior ---
 $topHeaderGrid = New-Object System.Windows.Forms.TableLayoutPanel
 $topHeaderGrid.Dock        = [System.Windows.Forms.DockStyle]::Top
 $topHeaderGrid.AutoSize    = $true
@@ -779,7 +1855,6 @@ $topHeaderGrid.Controls.Add($topPanel, 0, 0)
 $topHeaderGrid.Controls.Add($btnToEasy, 1, 0)
 $rootLayout.Controls.Add($topHeaderGrid, 0, 0)
 
-# --- Fila 1: Llista de fitxers + avís Drag & Drop ---
 $listContainer = New-Object System.Windows.Forms.TableLayoutPanel
 $listContainer.Dock        = [System.Windows.Forms.DockStyle]::Fill
 $listContainer.ColumnCount = 1
@@ -805,15 +1880,14 @@ $listView.AllowDrop     = $true
 
 $colFile   = $listView.Columns.Add('Fitxer', 220)
 $colType   = $listView.Columns.Add('Ext.', 55)
-$colReal   = $listView.Columns.Add('Format real', 165)
-$colFolder = $listView.Columns.Add('Carpeta origen', 260)
+$colReal   = $listView.Columns.Add('Format real', 180)
+$colFolder = $listView.Columns.Add('Carpeta origen', 245)
 $colStatus = $listView.Columns.Add('Estat', 240)
 
 $listContainer.Controls.Add($lblHint, 0, 0)
 $listContainer.Controls.Add($listView, 0, 1)
 $rootLayout.Controls.Add($listContainer, 0, 1)
 
-# --- Fila 2: Opcions de destí i conversió ---
 $grpOptions = New-Object System.Windows.Forms.GroupBox
 $grpOptions.Text     = 'Destí i opcions de conversió'
 $grpOptions.Dock     = [System.Windows.Forms.DockStyle]::Fill
@@ -902,11 +1976,11 @@ $lblEngine.Margin   = New-Object System.Windows.Forms.Padding(0, 6, 6, 0)
 
 $cmbEngine = New-Object System.Windows.Forms.ComboBox
 $cmbEngine.DropDownStyle = [System.Windows.Forms.ComboBoxStyle]::DropDownList
-$cmbEngine.Width         = 440
-$cmbEngine.DropDownWidth = 440
-[void]$cmbEngine.Items.Add('Automàtic (CLI OLE2 -> Office COM -> LibreOffice)')
+$cmbEngine.Width         = 460
+$cmbEngine.DropDownWidth = 460
+[void]$cmbEngine.Items.Add('Automàtic (CLI OLE2 -> Office COM -> LO / Rescat BIFF5)')
 [void]$cmbEngine.Items.Add('Només Office CLI (wordconv / excelcnv)')
-[void]$cmbEngine.Items.Add('Només Microsoft Office (COM)')
+[void]$cmbEngine.Items.Add('Només Microsoft Office (COM + Rescat BIFF5)')
 [void]$cmbEngine.Items.Add('Només LibreOffice (Headless)')
 switch ($cfg.Engine) {
     'OfficeCLI'   { $cmbEngine.SelectedIndex = 1 }
@@ -928,7 +2002,6 @@ $optGrid.SetColumnSpan($enginePanel, 3)
 $grpOptions.Controls.Add($optGrid)
 $rootLayout.Controls.Add($grpOptions, 0, 2)
 
-# --- Fila 3: Progrés i estat ---
 $progressPanel = New-Object System.Windows.Forms.TableLayoutPanel
 $progressPanel.Dock        = [System.Windows.Forms.DockStyle]::Fill
 $progressPanel.AutoSize    = $true
@@ -950,7 +2023,6 @@ $progressPanel.Controls.Add($progressBar, 0, 0)
 $progressPanel.Controls.Add($lblStatus, 0, 1)
 $rootLayout.Controls.Add($progressPanel, 0, 3)
 
-# --- Fila 4: Botons d'acció ---
 $bottomPanel = New-Object System.Windows.Forms.FlowLayoutPanel
 $bottomPanel.Dock          = [System.Windows.Forms.DockStyle]::Fill
 $bottomPanel.AutoSize      = $true
@@ -1010,7 +2082,7 @@ function Set-UiMode {
         } else {
             $easyLayout.Visible = $false
             $form.MinimumSize   = New-Object System.Drawing.Size(800, 550)
-            $form.Size          = New-Object System.Drawing.Size(1000, 670)
+            $form.Size          = New-Object System.Drawing.Size(1020, 670)
             $rootLayout.Visible = $true
             $form.Text          = 'Conversor DOC/XLS a DOCX/XLSX — Mode avançat'
             Update-OutputControlsState
@@ -1049,18 +2121,18 @@ function Resize-EngineComboBox {
         }
     }
     $arrowWidth  = [System.Windows.Forms.SystemInformation]::VerticalScrollBarWidth
-    $targetWidth = [Math]::Max(440, $maxTextWidth + $arrowWidth + 28)
+    $targetWidth = [Math]::Max(460, $maxTextWidth + $arrowWidth + 28)
     $cmbEngine.Width         = $targetWidth
     $cmbEngine.DropDownWidth = $targetWidth
 }
 
 function Resize-ListColumns {
-    $w = [Math]::Max(500, $listView.ClientSize.Width - 4)
-    $colFile.Width   = [int]($w * 0.23)
+    $w = [Math]::Max(520, $listView.ClientSize.Width - 4)
+    $colFile.Width   = [int]($w * 0.22)
     $colType.Width   = [int]($w * 0.06)
-    $colReal.Width   = [int]($w * 0.16)
-    $colFolder.Width = [int]($w * 0.27)
-    $colStatus.Width = [int]($w * 0.28)
+    $colReal.Width   = [int]($w * 0.19)
+    $colFolder.Width = [int]($w * 0.26)
+    $colStatus.Width = [int]($w * 0.27)
 }
 
 function Find-QueueItemByPath {
@@ -1086,6 +2158,7 @@ function Add-PathsToQueue {
 
     $added     = 0
     $fakeFound = 0
+    $biffFound = 0
     $motwFound = 0
 
     $listView.BeginUpdate()
@@ -1124,6 +2197,7 @@ function Add-PathsToQueue {
                     $hasMotW    = Test-HasMotW -Path $filePath
 
                     if ($realFormat.IsFake) { $fakeFound++ }
+                    if ($realFormat.Code -eq 'BIFF5') { $biffFound++ }
                     if ($hasMotW) { $motwFound++ }
 
                     $realLabel = $realFormat.Label
@@ -1144,7 +2218,6 @@ function Add-PathsToQueue {
                     [void]$listView.Items.Add($lvi)
                     $added++
                 } elseif ($script:CurrentMode -eq 'Easy') {
-                    # Si es torna a arrossegar un fitxer ja processat en Mode fàcil, es torna a encuar
                     $existing = Find-QueueItemByPath -FilePath $filePath
                     if ($null -ne $existing -and $existing.Tag.Done) {
                         $existing.Tag.Done         = $false
@@ -1162,6 +2235,7 @@ function Add-PathsToQueue {
     Update-FileCounter
     if ($added -gt 0) {
         $notes = @()
+        if ($biffFound -gt 0) { $notes += "$biffFound BIFF5" }
         if ($fakeFound -gt 0) { $notes += "$fakeFound fals(os)" }
         if ($motwFound -gt 0) { $notes += "$motwFound amb MotW" }
         $extra = if ($notes.Count -gt 0) { " ($($notes -join ', '))" } else { '' }
@@ -1237,7 +2311,7 @@ function Save-CurrentConfig {
 
 #endregion
 
-#region Motors de conversió (Office CLI + Office COM + LibreOffice Headless)
+#region Motors de conversió (Office CLI + Office COM + LibreOffice Headless + Rescat BIFF5)
 
 function Convert-TempFileWithOfficeCli {
     param(
@@ -1464,7 +2538,6 @@ function Start-ConversionBatch {
         Save-CurrentConfig
     }
 
-    # En Mode fàcil es fa servir sempre el motor automàtic; en Mode avançat el seleccionat
     $engineMode   = if ($isEasyMode) { 'Auto' } else { Get-SelectedEngineKey }
     $wordConvPath = Find-OfficeCliTool -ToolName 'wordconv.exe'
     $excelCnvPath = Find-OfficeCliTool -ToolName 'excelcnv.exe'
@@ -1490,7 +2563,6 @@ function Start-ConversionBatch {
         return
     }
 
-    # Si en Mode avançat tots els fitxers ja estaven processats, es reinicia l'estat per tornar-los a convertir
     if (-not $OnlyPending) {
         $hasPending = $false
         foreach ($it in $listView.Items) {
@@ -1513,6 +2585,7 @@ function Start-ConversionBatch {
     $cliCount        = 0
     $comCount        = 0
     $loCount         = 0
+    $biffCount       = 0
     $skipCount       = 0
     $errCount        = 0
     $processed       = 0
@@ -1541,6 +2614,7 @@ function Start-ConversionBatch {
 
     $wordApp        = $null
     $excelApp       = $null
+    $excelIntl      = $null
     $wordComFailed  = ($engineMode -in @('OfficeCLI', 'LibreOffice'))
     $excelComFailed = ($engineMode -in @('OfficeCLI', 'LibreOffice'))
 
@@ -1555,7 +2629,6 @@ function Start-ConversionBatch {
             $meta = $item.Tag
             if ($meta.Done) { continue }
 
-            # Recalcula el total pendent per si s'han arrossegat més fitxers mentre convertia
             $remPending = 0
             for ($j = $i; $j -lt $listView.Items.Count; $j++) {
                 if (-not $listView.Items[$j].Tag.Done) { $remPending++ }
@@ -1653,6 +2726,8 @@ function Start-ConversionBatch {
             $usedEngineLabel = ''
             $cliFailedReason = ''
             $comFailedReason = ''
+            $deferredComEx   = $null
+            $deferredLoEx    = $null
 
             try {
                 Get-ChildItem -LiteralPath $workDir -Force -ErrorAction SilentlyContinue |
@@ -1668,7 +2743,11 @@ function Start-ConversionBatch {
 
                 if ($chkUnblockMotW.Checked) {
                     Remove-MotWFromTempFile -TempPath $tempIn
-                    if ($meta.HasMotW) { $motwRemoved = $true }
+                    if ($meta.HasMotW -and -not (Test-HasMotW -Path $tempIn)) {
+                        $motwRemoved = $true
+                    } elseif ($meta.HasMotW) {
+                        $attemptTrace.Add("MotW: no s'ha pogut eliminar Zone.Identifier de $tempIn")
+                    }
                 }
 
                 # --- Nivell 1: Office CLI (prioritari per a OLE2 reals en mode Automàtic, o exclusiu en OfficeCLI) ---
@@ -1701,7 +2780,7 @@ function Start-ConversionBatch {
                         [System.Windows.Forms.Application]::DoEvents()
                     }
                 } elseif ($engineMode -eq 'Auto') {
-                    $skipReason = if (-not $isRealOle2) { "format '$($realFormat.Code)' no és OLE2" } else { "$cliToolName.exe no trobat" }
+                    $skipReason = if (-not $isRealOle2) { "format '$($realFormat.Code)' no és OLE2 estàndard" } else { "$cliToolName.exe no trobat" }
                     $attemptTrace.Add("CLI ($cliToolName): omès ($skipReason)")
                 }
 
@@ -1764,6 +2843,7 @@ function Start-ConversionBatch {
                                 $excelApp.DisplayAlerts      = $false
                                 $excelApp.AskToUpdateLinks   = $false
                                 $excelApp.AutomationSecurity = 3
+                                $excelIntl = Get-ExcelLocaleTokens -ExcelApp $excelApp
                             } catch {
                                 $excelComFailed = $true
                                 $attemptTrace.Add("Excel COM (init): $(Format-ExceptionDetail $_.Exception)")
@@ -1800,7 +2880,8 @@ function Start-ConversionBatch {
                                 $attemptTrace.Add("Excel COM: $(Format-ExceptionDetail $officeEx)")
                                 if (Test-IsComDisconnected $officeEx) {
                                     Release-ComObjectSafe $excelApp
-                                    $excelApp = $null
+                                    $excelApp  = $null
+                                    $excelIntl = $null
                                 }
                             } finally {
                                 if ($null -ne $wb) {
@@ -1823,11 +2904,17 @@ function Start-ConversionBatch {
                         if (Test-IsPasswordError $officeEx) {
                             throw 'Fitxer protegit amb contrasenya.'
                         }
-                        $isBlocked = Test-IsFileBlockOrPolicyError $officeEx
+                        $isBlocked   = Test-IsFileBlockOrPolicyError $officeEx
+                        $canTryBiff5 = ($ext -eq '.xls') -and ($realFormat.Code -in @('BIFF5', 'OLE2')) -and (-not $excelComFailed)
+
                         if ($engineMode -eq 'Auto' -and $sofficePath) {
                             $comFailedReason = if ($isBlocked) { 'File Block' } else { 'Error Office' }
+                            $deferredComEx   = $officeEx
                             $item.SubItems[4].Text = "Fallback LibreOffice ($comFailedReason)..."
                             [System.Windows.Forms.Application]::DoEvents()
+                        } elseif ($canTryBiff5) {
+                            $comFailedReason = if ($realFormat.Code -eq 'BIFF5') { 'BIFF5 / File Block' } else { 'Error Office' }
+                            $deferredComEx   = $officeEx
                         } else {
                             if ($isBlocked -and $engineMode -eq 'Auto' -and -not $sofficePath) {
                                 $attemptTrace.Add('LibreOffice: no trobat al sistema')
@@ -1838,38 +2925,108 @@ function Start-ConversionBatch {
                     }
                 }
 
-                # --- Nivell 3: LibreOffice Headless (mode directe o fallback final) ---
+                # --- Nivell 3: LibreOffice Headless (mode directe o fallback abans de rescat BIFF5) ---
                 if (-not $converted -and $engineMode -in @('Auto', 'LibreOffice')) {
-                    if (-not $sofficePath) {
-                        $attemptTrace.Add('LibreOffice: no trobat al sistema')
-                        throw 'Cap motor disponible (Office CLI, Office COM ni LibreOffice).'
-                    }
-                    try {
-                        Convert-TempFileWithLibreOffice `
-                            -SofficePath    $sofficePath `
-                            -ProfileDir     $loProfileDir `
-                            -TempInputPath  $tempIn `
-                            -TempOutputPath $tempOut `
-                            -DeclaredExt    $ext `
-                            -RealFormatCode $realFormat.Code `
-                            -TargetFormat   $targetFormat
-                        $converted = $true
-                        $loCount++
+                    if ($sofficePath) {
+                        try {
+                            Convert-TempFileWithLibreOffice `
+                                -SofficePath    $sofficePath `
+                                -ProfileDir     $loProfileDir `
+                                -TempInputPath  $tempIn `
+                                -TempOutputPath $tempOut `
+                                -DeclaredExt    $ext `
+                                -RealFormatCode $realFormat.Code `
+                                -TargetFormat   $targetFormat
+                            $converted = $true
+                            $loCount++
 
-                        if ($engineMode -eq 'Auto') {
-                            $isFallback = $true
-                            $fbReason   = if ($comFailedReason) { $comFailedReason } elseif ($cliFailedReason) { $cliFailedReason } else { 'Sense Office' }
-                            $usedEngineLabel = "Fallback LO: $fbReason"
-                        } else {
-                            $usedEngineLabel = 'LibreOffice'
+                            if ($engineMode -eq 'Auto') {
+                                $isFallback      = $true
+                                $fbReason        = if ($comFailedReason) { $comFailedReason } elseif ($cliFailedReason) { $cliFailedReason } else { 'Sense Office' }
+                                $usedEngineLabel = "Fallback LO: $fbReason"
+                            } else {
+                                $usedEngineLabel = 'LibreOffice'
+                            }
+                        } catch {
+                            $deferredLoEx = $_.Exception
+                            $attemptTrace.Add("LibreOffice: $(Format-ExceptionDetail $deferredLoEx)")
+                            if ($engineMode -eq 'LibreOffice' -or $script:CancelRequested) {
+                                throw
+                            }
                         }
-                    } catch {
-                        $attemptTrace.Add("LibreOffice: $(Format-ExceptionDetail $_.Exception)")
-                        throw
+                    } elseif ($engineMode -eq 'LibreOffice') {
+                        $attemptTrace.Add('LibreOffice: no trobat al sistema')
+                        throw "No s'ha trobat LibreOffice (soffice.exe) al sistema."
+                    } else {
+                        $attemptTrace.Add('LibreOffice: no trobat al sistema')
                     }
                 }
 
-                if (-not $converted -or -not (Test-IsValidOoxmlFile -Path $tempOut)) {
+                # --- Nivell 4: Rescat binari OLE2 + BIFF5 (Excel 5.0/95 en PowerShell pur -> Excel COM Workbooks.Add) ---
+                if (-not $converted -and $ext -eq '.xls' -and $engineMode -in @('Auto', 'Office') -and ($realFormat.Code -in @('BIFF5', 'OLE2'))) {
+                    $fileBytes = [System.IO.File]::ReadAllBytes($tempIn)
+                    $bookBytes = Get-Ole2StreamBytes -FileBytes $fileBytes -StreamName 'Book' -Optional
+
+                    if ($null -ne $bookBytes -and $bookBytes.Length -gt 0) {
+                        if (-not $excelComFailed -and $null -eq $excelApp) {
+                            try {
+                                $excelApp = New-Object -ComObject Excel.Application
+                                $excelApp.Visible            = $false
+                                $excelApp.DisplayAlerts      = $false
+                                $excelApp.AskToUpdateLinks   = $false
+                                $excelApp.AutomationSecurity = 3
+                                $excelIntl = Get-ExcelLocaleTokens -ExcelApp $excelApp
+                            } catch {
+                                $excelComFailed = $true
+                                $attemptTrace.Add("Rescat BIFF5 (init Excel): $(Format-ExceptionDetail $_.Exception)")
+                            }
+                        }
+
+                        if ($null -ne $excelApp) {
+                            if ($null -eq $excelIntl) {
+                                $excelIntl = Get-ExcelLocaleTokens -ExcelApp $excelApp
+                            }
+                            $item.SubItems[4].Text = 'Rescat BIFF5 (Excel 5/95)...'
+                            [System.Windows.Forms.Application]::DoEvents()
+
+                            try {
+                                Convert-TempBiff5WithPureParser `
+                                    -ExcelApp       $excelApp `
+                                    -Intl           $excelIntl `
+                                    -BookBytes      $bookBytes `
+                                    -TempOutputPath $tempOut
+
+                                if (-not (Test-IsValidOoxmlFile -Path $tempOut)) {
+                                    throw 'El rescat BIFF5 no ha generat un fitxer .xlsx vàlid.'
+                                }
+
+                                $converted       = $true
+                                $isFallback      = $true
+                                $usedEngineLabel = 'Rescat BIFF5'
+                                $biffCount++
+                                $attemptTrace.Add("Rescat BIFF5: convertit correctament ($($bookBytes.Length) bytes del stream Book)")
+                            } catch {
+                                $attemptTrace.Add("Rescat BIFF5: $(Format-ExceptionDetail $_.Exception)")
+                                if (Test-IsComDisconnected $_.Exception) {
+                                    Release-ComObjectSafe $excelApp
+                                    $excelApp  = $null
+                                    $excelIntl = $null
+                                }
+                                throw
+                            }
+                        }
+                    } else {
+                        $attemptTrace.Add('Rescat BIFF5: omès (el fitxer no conté el stream Book)')
+                    }
+                }
+
+                if (-not $converted) {
+                    if ($null -ne $deferredLoEx)  { throw $deferredLoEx.Message }
+                    if ($null -ne $deferredComEx) { throw $deferredComEx.Message }
+                    throw 'Cap motor disponible (Office CLI, Office COM, LibreOffice ni Rescat BIFF5).'
+                }
+
+                if (-not (Test-IsValidOoxmlFile -Path $tempOut)) {
                     throw "No s'ha generat cap fitxer de sortida vàlid."
                 }
 
@@ -1933,7 +3090,8 @@ function Start-ConversionBatch {
             $lblEasyStatus.Text      = $stopMsg
             $lblEasyStatus.ForeColor = [System.Drawing.Color]::DarkGoldenrod
         } else {
-            $lblStatus.Text = "Completat: $okCount OK ($cliCount CLI, $comCount COM, $loCount LO), $skipCount omès/omesos, $errCount error(s).$logInfoSuffix"
+            $biffPart = if ($biffCount -gt 0) { ", $biffCount BIFF5" } else { '' }
+            $lblStatus.Text = "Completat: $okCount OK ($cliCount CLI, $comCount COM, $loCount LO$biffPart), $skipCount omès/omesos, $errCount error(s).$logInfoSuffix"
 
             if ($errCount -gt 0) {
                 $lblEasyStatus.ForeColor = [System.Drawing.Color]::DarkRed
@@ -1946,8 +3104,9 @@ function Start-ConversionBatch {
                 $lblEasyStatus.ForeColor = [System.Drawing.Color]::DarkGoldenrod
                 $lblEasyStatus.Text      = "Omès: $skipCount fitxer(s) ja existien (activa sobreescriptura al Mode avançat)."
             } else {
+                $easyBiffNote = if ($biffCount -gt 0) { " ($biffCount rescat BIFF5)" } else { '' }
                 $lblEasyStatus.ForeColor = [System.Drawing.Color]::DarkGreen
-                $lblEasyStatus.Text      = "Completat: $okCount convertit(s), $skipCount omès/omesos, 0 errors."
+                $lblEasyStatus.Text      = "Completat: $okCount convertit(s)$easyBiffNote, $skipCount omès/omesos, 0 errors."
             }
         }
     } finally {
@@ -1959,7 +3118,8 @@ function Start-ConversionBatch {
         if ($null -ne $excelApp) {
             try { $excelApp.Quit() } catch { }
             Release-ComObjectSafe $excelApp
-            $excelApp = $null
+            $excelApp  = $null
+            $excelIntl = $null
         }
         [GC]::Collect()
         [GC]::WaitForPendingFinalizers()
@@ -1995,7 +3155,6 @@ function Invoke-IncomingPaths {
     }
 }
 
-# Dibuix de la vora discontínua i icona vectorial a la Drop Zone del Mode fàcil
 $dropZonePanel.Add_Paint({
     param($sender, $e)
     $g = $e.Graphics
@@ -2013,7 +3172,7 @@ $dropZonePanel.Add_Paint({
     $g.DrawRectangle($pen, $rect)
     $pen.Dispose()
 
-    $cx = [int]($sender.ClientSize.Width / 2)
+    $cx   = [int]($sender.ClientSize.Width / 2)
     $topY = 16
     $iconPen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(45, 105, 175), 2.2)
     $g.DrawRectangle($iconPen, $cx - 14, $topY, 28, 34)
